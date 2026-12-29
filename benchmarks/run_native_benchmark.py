@@ -1,12 +1,28 @@
-#!/usr/bin/env python3
-"""Benchmark the Rust estimator kernel against the Python reference.
+"""Matched-scope end-to-end benchmark for the native Rust engine.
 
-Every engine consumes the same NumPy-seeded draws for a delay level. Phases are
-timed and reported separately: NumPy draw generation, Python reference
-estimators on a measured subset, full Python ``simulate_replication`` on a
-smaller subset, and the Rust kernel at each thread count over the full grid
-(warmup plus repeated timed passes). Summary, raw timing, parity, manifest, and
-figure files are written with crash-safe temp-file + fsync + ``os.replace``.
+Every headline number compares full end-to-end draw + estimate work on the
+exact same number of replications per delay level and trial, with no subsets
+and no extrapolation:
+
+* ``python_full`` - Python ``draw_replication_inputs`` followed by
+  ``estimate_from_inputs`` (all four estimators and their standard errors) for
+  all ``R`` replications of every delay level. The deterministic shared
+  analytic truth ``true_theta(config)`` is computed once before timing (the
+  study's ``simulate_replication`` recomputes that same constant per call, so
+  it is excluded from both engines' timed region).
+* ``rust_native_e2e`` - fused native Philox4x32-10 draw plus all four Rust
+  estimators and standard errors in Rayon with reusable scratch buffers, on
+  exactly the same ``R`` replications per level for every thread count.
+
+Secondary diagnostics (``stage = "estimator_only_on_numpy_draws"``) time
+NumPy draws alone and the pre-drawn ``from_arrays`` Rust estimator kernel;
+they are clearly separated and never used in headline end-to-end speedups.
+
+Two verification tiers are recorded separately: pointwise ``< 1e-12`` parity
+on identical pre-drawn NumPy arrays (``native_benchmark_parity.csv``), and
+statistical equivalence between the native Philox engine and the Python DGP
+(``native_statistical_equivalence.csv``), plus exact thread-count invariance of
+the native e2e outputs and receipts.
 """
 from __future__ import annotations
 
@@ -19,6 +35,7 @@ import io
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,10 +46,10 @@ from typing import Any
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
+from matplotlib.patches import Patch  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STUDY_SRC = REPO_ROOT / "selective_evaluation" / "delayed_feedback_calibration" / "src"
@@ -44,11 +61,14 @@ from delayed_feedback_calibration.config import load_config  # noqa: E402
 from delayed_feedback_calibration.estimators import (  # noqa: E402
     METHODS,
     draw_replication_inputs,
+    estimate_from_inputs,
     simulate_replication,
     true_theta,
 )
 
-DEFAULT_CONFIG = REPO_ROOT / "selective_evaluation" / "delayed_feedback_calibration" / "configs" / "full.yaml"
+DEFAULT_CONFIG = (
+    REPO_ROOT / "selective_evaluation" / "delayed_feedback_calibration" / "configs" / "full.yaml"
+)
 DEFAULT_OUTPUT = REPO_ROOT / "benchmarks" / "results"
 PARITY_TOLERANCE = 1e-12
 ARRAY_KEYS = ("z", "channel", "selected", "observed_time", "observed_event")
@@ -59,31 +79,41 @@ BUFFER_DTYPES = {
     "observed_time": np.float64,
     "observed_event": bool,
 }
+STAGE_E2E = "end_to_end"
+STAGE_DIAGNOSTIC = "estimator_only_on_numpy_draws"
 
 FULL_DEFAULTS: dict[str, Any] = {
-    "replications": 20_000,
-    "delays": [0.0, 0.15, 0.3, 0.45, 0.6, 0.75],
+    "replications": 2_000,
+    "delays": [0.0, 0.25, 0.5, 0.75],
     "threads": [1, 2, 4, 8, 16],
     "repetitions": 5,
-    "python_reps": 500,
-    "python_full_reps": 100,
+    "python_repetitions": 3,
+    "parity_reps": 500,
+    "parity_delays": [0.0, 0.15, 0.3, 0.45, 0.6, 0.75],
+    "diagnostic_threads": [1, 16],
+    "warmup_reps": 8,
 }
 SMOKE_DEFAULTS: dict[str, Any] = {
-    "replications": 500,
-    "delays": [0.0, 0.6],
+    "replications": 200,
+    "delays": [0.0, 0.5],
     "threads": [1, 2, 4, 8, 16],
     "repetitions": 3,
-    "python_reps": 100,
-    "python_full_reps": 30,
+    "python_repetitions": 2,
+    "parity_reps": 20,
+    "parity_delays": [0.0, 0.15, 0.3, 0.45, 0.6, 0.75],
+    "diagnostic_threads": [1, 16],
+    "warmup_reps": 4,
 }
 
 NAVY = "#1B365D"
-TERRA = "#C85A32"
 TEAL = "#2A7B6F"
+TERRA = "#C85A32"
+AMBER = "#D49A2A"
 INK = "#0F172A"
 MUTED = "#64748B"
 SPINE = "#475569"
 GRID = "#E2E8F0"
+DELAY_COLORS = (NAVY, TEAL, TERRA, AMBER)
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +146,11 @@ def csv_text(rows: list[dict[str, Any]], fieldnames: list[str]) -> str:
     writer = csv.DictWriter(buffer, fieldnames=fieldnames, lineterminator="\n")
     writer.writeheader()
     for row in rows:
-        writer.writerow({key: ("" if row.get(key) is None else row.get(key)) for key in fieldnames})
+        clean = {}
+        for key in fieldnames:
+            value = row.get(key)
+            clean[key] = "" if value is None else value
+        writer.writerow(clean)
     return buffer.getvalue()
 
 
@@ -232,6 +266,43 @@ def physical_cores() -> int | None:
     return None
 
 
+def ram_gb() -> float | None:
+    if sys.platform.startswith("win"):
+        try:
+            class MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return round(float(status.ullTotalPhys) / (1024.0**3), 2)
+        except Exception:
+            pass
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    kib = float(line.split()[1])
+                    return round(kib / (1024.0 * 1024.0), 2)
+        except (OSError, ValueError, IndexError):
+            pass
+    if sys.platform == "darwin":
+        out = _run_quiet(["sysctl", "-n", "hw.memsize"])
+        if out and out.isdigit():
+            return round(int(out) / (1024.0**3), 2)
+    return None
+
+
 def rustc_version() -> str:
     candidates = ["rustc"]
     cargo_bin = Path.home() / ".cargo" / "bin"
@@ -291,16 +362,6 @@ def command_line() -> str:
     return "python " + " ".join([script, *(_sanitize_arg(arg) for arg in sys.argv[1:])])
 
 
-# ---------------------------------------------------------------------------
-# Statistics helpers
-# ---------------------------------------------------------------------------
-def median_iqr(values: list[float]) -> tuple[float, float]:
-    array = np.asarray(values, dtype=np.float64)
-    median = float(np.median(array))
-    q1, q3 = np.percentile(array, [25.0, 75.0])
-    return median, float(q3 - q1)
-
-
 def _relativize(path_text: str | None, default: Path) -> Path:
     if path_text is None:
         return default
@@ -310,267 +371,347 @@ def _relativize(path_text: str | None, default: Path) -> Path:
     return candidate
 
 
+def _label(delay: float) -> str:
+    return f"{float(delay):.4g}"
+
+
+def _thread_value(threads: int | None) -> str:
+    return "" if threads is None else str(int(threads))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", default=None, help="Study YAML config (default: study configs/full.yaml)")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--config", default=None, help="Study YAML config (default: full.yaml)")
     parser.add_argument("--output", default=None, help="Output directory (default: benchmarks/results)")
-    parser.add_argument("--smoke", action="store_true", help="Small smoke workload (R=500, 2 delay levels)")
+    parser.add_argument("--smoke", action="store_true", help="Small smoke workload (R=200, 2 delay levels)")
     parser.add_argument("--replications", type=int, default=None, help="Replications per delay level")
     parser.add_argument("--delays", default=None, help="Comma-separated delay levels")
-    parser.add_argument("--threads", default=None, help="Comma-separated thread counts (1..64)")
-    parser.add_argument("--repetitions", type=int, default=None, help="Timed repetitions per thread count")
-    parser.add_argument("--python-reps", type=int, default=None, help="Replications timed for Python estimators")
-    parser.add_argument("--python-full-reps", type=int, default=None, help="Replications timed for full simulate_replication")
-    parser.add_argument("--warmup-reps", type=int, default=64, help="Warmup replications for the Rust kernel")
+    parser.add_argument("--threads", default=None, help="Comma-separated thread counts (1..256)")
+    parser.add_argument(
+        "--repetitions", type=int, default=None, help="Timed Rust repetitions per delay and thread count"
+    )
+    parser.add_argument(
+        "--python-repetitions",
+        type=int,
+        default=None,
+        help="Timed full Python end-to-end repetitions per delay level",
+    )
+    parser.add_argument(
+        "--parity-reps", type=int, default=None, help="Replications per delay for pointwise parity"
+    )
     return parser.parse_args(argv)
 
 
 # ---------------------------------------------------------------------------
-# Benchmark core
+# Timing and statistics
 # ---------------------------------------------------------------------------
-def run_level(
-    config: dict[str, Any],
-    native: Any,
-    delay: float,
-    delay_index: int,
-    *,
-    replications: int,
-    python_reps: int,
-    python_full_reps: int,
-    threads_list: list[int],
-    repetitions: int,
-    warmup_reps: int,
+def median_iqr(values: list[float]) -> tuple[float, float, float, float]:
+    array = np.asarray(values, dtype=np.float64)
+    median = float(np.median(array))
+    q1, q3 = np.percentile(array, [25.0, 75.0])
+    return median, float(q3 - q1), float(array.min()), float(array.max())
+
+
+def _native_e2e_base_kwargs(
+    config: dict[str, Any], replications: int, seed: int, threads: int | None
 ) -> dict[str, Any]:
-    """Draw one delay level once and time every phase on those inputs."""
-    delay_label = f"{delay:.4g}"
-    base_seed = int(config["seed"])
-    population = int(config["population"])
-    horizon = float(config["horizon"])
-    n_bins = int(config["n_bins"])
-
-    buffers = {key: np.empty((replications, population), dtype=dtype) for key, dtype in BUFFER_DTYPES.items()}
-    raw_rows: list[dict[str, Any]] = []
-
-    started = time.perf_counter()
-    for rep in range(replications):
-        row = draw_replication_inputs(config, delay, base_seed + 10_000 * delay_index + rep)
-        buffers["z"][rep] = row["z"]
-        buffers["channel"][rep] = row["channel"]
-        buffers["selected"][rep] = row["selected"]
-        buffers["observed_time"][rep] = row["observed_time"]
-        buffers["observed_event"][rep] = row["observed_event"] > 0.5
-    draw_s = time.perf_counter() - started
-    raw_rows.append({
-        "delay": delay_label, "engine": "numpy_draws", "threads": None,
-        "repetition": 0, "measured_reps": replications, "seconds": draw_s, "phase": "timed",
-    })
-
-    subset_rows = [
-        {key: buffers[key][rep] for key in ARRAY_KEYS}
-        for rep in range(python_reps)
-    ]
-
-    # Python reference estimators on the measured subset.
-    nb.reference_batch(subset_rows[: min(3, python_reps)], config)
-    started = time.perf_counter()
-    py_est, py_se = nb.reference_batch(subset_rows, config)
-    py_s = time.perf_counter() - started
-    raw_rows.append({
-        "delay": delay_label, "engine": "python_estimator", "threads": None,
-        "repetition": 0, "measured_reps": python_reps, "seconds": py_s, "phase": "timed",
-    })
-
-    # Parity on the exact same subset rows.
-    rust_subset = min(threads_list)
-    rs_est, rs_se = nb.run_native_batch(subset_rows, config, threads=rust_subset)
-    parity_rows: list[dict[str, Any]] = []
-    for j, method in enumerate(METHODS):
-        parity_rows.append({
-            "delay": delay_label, "method": method, "parameter": "estimate",
-            "n_replications": python_reps,
-            "max_abs_error": float(np.max(np.abs(py_est[:, j] - rs_est[:, j]))),
-        })
-        parity_rows.append({
-            "delay": delay_label, "method": method, "parameter": "se",
-            "n_replications": python_reps,
-            "max_abs_error": float(np.max(np.abs(py_se[:, j] - rs_se[:, j]))),
-        })
-
-    # Full Python reference path (draws + true_theta + estimators) on a smaller subset.
-    for rep in range(min(2, python_full_reps)):
-        simulate_replication(config, delay, base_seed + 10_000 * delay_index + rep)
-    started = time.perf_counter()
-    for rep in range(python_full_reps):
-        simulate_replication(config, delay, base_seed + 10_000 * delay_index + rep)
-    full_s = time.perf_counter() - started
-    raw_rows.append({
-        "delay": delay_label, "engine": "python_full_simulate", "threads": None,
-        "repetition": 0, "measured_reps": python_full_reps, "seconds": full_s, "phase": "timed",
-    })
-
-    # Rust kernel over the full grid at each thread count.
-    rust_timings: dict[int, list[float]] = {}
-    output_hashes: dict[int, str] = {}
-    warmup_rows = subset_rows[: min(len(subset_rows), warmup_reps)]
-    for threads in threads_list:
-        started = time.perf_counter()
-        nb.run_native_batch(warmup_rows, config, threads=threads)
-        warm_elapsed = time.perf_counter() - started
-        raw_rows.append({
-            "delay": delay_label, "engine": "rust", "threads": threads,
-            "repetition": 0, "measured_reps": len(warmup_rows), "seconds": warm_elapsed, "phase": "warmup",
-        })
-        timed: list[float] = []
-        for repetition in range(repetitions):
-            started = time.perf_counter()
-            est, se = native.run_replications(
-                buffers["z"], buffers["channel"], buffers["selected"],
-                buffers["observed_time"], buffers["observed_event"],
-                horizon, n_bins, threads=threads,
-            )
-            elapsed = time.perf_counter() - started
-            timed.append(elapsed)
-            raw_rows.append({
-                "delay": delay_label, "engine": "rust", "threads": threads,
-                "repetition": repetition, "measured_reps": replications, "seconds": elapsed, "phase": "timed",
-            })
-            if repetition == 0:
-                output_hashes[threads] = hashlib.sha256(est.tobytes() + se.tobytes()).hexdigest()
-        if len(set(output_hashes.values())) != 1:
-            raise RuntimeError(f"Rust outputs differ across thread counts at delay {delay_label}")
-        rust_timings[threads] = timed
-
-    del buffers, subset_rows
+    channels = config["channels"]
     return {
-        "delay": float(delay),
-        "delay_label": delay_label,
-        "replications": replications,
-        "python_reps": python_reps,
-        "python_full_reps": python_full_reps,
-        "draw_s": draw_s,
-        "python_estimator_s": py_s,
-        "python_full_s": full_s,
-        "rust_timings": rust_timings,
-        "parity_rows": parity_rows,
-        "raw_rows": raw_rows,
-        "output_hash": output_hashes[threads_list[0]],
+        "seed": int(seed),
+        "population": int(config["population"]),
+        "n_replications": int(replications),
+        "horizon": float(config["horizon"]),
+        "n_bins": int(config["n_bins"]),
+        "share0": float(channels[0]["share"]),
+        "share1": float(channels[1]["share"]),
+        "base_rate0": float(channels[0]["base_rate"]),
+        "base_rate1": float(channels[1]["base_rate"]),
+        "select_intercept0": float(channels[0]["select_intercept"]),
+        "select_intercept1": float(channels[1]["select_intercept"]),
+        "select_slope0": float(channels[0]["select_slope"]),
+        "select_slope1": float(channels[1]["select_slope"]),
+        "risk_slope": float(config["risk_slope"]),
+        "threads": None if threads is None else int(threads),
     }
 
 
-def build_summary_rows(
-    level: dict[str, Any],
-    threads_list: list[int],
-    repetitions: int,
+def _output_digest(estimates: np.ndarray, standard_errors: np.ndarray) -> str:
+    return hashlib.sha256(
+        np.ascontiguousarray(estimates, dtype=np.float64).tobytes()
+        + np.ascontiguousarray(standard_errors, dtype=np.float64).tobytes()
+    ).hexdigest()
+
+
+def _python_level_trial(
+    config: dict[str, Any],
+    delay: float,
+    delay_index: int,
+    replications: int,
+    base_seed: int,
+    collect: bool,
+) -> tuple[float, np.ndarray | None, np.ndarray | None]:
+    """Time draw_replication_inputs + estimate_from_inputs for all R reps."""
+    est_rows: list[list[float]] | None = [] if collect else None
+    se_rows: list[list[float]] | None = [] if collect else None
+    last: dict[str, float] | None = None
+    started = time.perf_counter()
+    for rep in range(replications):
+        seed = base_seed + 10_000 * delay_index + rep
+        row = draw_replication_inputs(config, delay, seed)
+        out = estimate_from_inputs(
+            row["channel"],
+            row["z"],
+            row["selected"],
+            row["observed_time"],
+            row["observed_event"],
+            config,
+        )
+        last = out
+        if est_rows is not None and se_rows is not None:
+            est_rows.append([out[f"{method}_est"] for method in METHODS])
+            se_rows.append([out[f"{method}_se"] for method in METHODS])
+    elapsed = time.perf_counter() - started
+    if last is None:
+        raise RuntimeError("python trial produced no replications")
+    if est_rows is None or se_rows is None:
+        return elapsed, None, None
+    return elapsed, np.asarray(est_rows, dtype=np.float64), np.asarray(se_rows, dtype=np.float64)
+
+
+def _record(
+    trials: list[dict[str, Any]],
+    *,
+    stage: str,
+    engine: str,
+    delay: str,
+    threads: int | None,
+    trial_index: int,
+    measured_reps: int,
+    seconds: float,
+) -> None:
+    trials.append({
+        "stage": stage,
+        "engine": engine,
+        "delay": delay,
+        "threads": threads,
+        "trial": int(trial_index),
+        "measured_reps": int(measured_reps),
+        "seconds": float(seconds),
+    })
+
+
+def run_parity_check(
+    config: dict[str, Any],
+    native: Any,
+    parity_delays: list[float],
+    parity_reps: int,
+    threads: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Per-delay and pooled summary rows for one completed delay level."""
-    replications = int(level["replications"])
-    python_reps = int(level["python_reps"])
-    full_reps = int(level["python_full_reps"])
-    delay = level["delay"]
-
-    py_thr = python_reps / level["python_estimator_s"]
-    full_thr = full_reps / level["python_full_s"]
-    entries: list[dict[str, Any]] = [
-        {
-            "engine": "numpy_draws", "threads": None, "measured_reps": replications, "repetitions": 1,
-            "median_s": level["draw_s"], "iqr_s": 0.0, "throughput_reps_per_s": replications / level["draw_s"],
-        },
-        {
-            "engine": "python_estimator", "threads": None, "measured_reps": python_reps, "repetitions": 1,
-            "median_s": level["python_estimator_s"], "iqr_s": 0.0,
-            "throughput_reps_per_s": python_reps / level["python_estimator_s"],
-        },
-        {
-            "engine": "python_full_simulate", "threads": None, "measured_reps": full_reps, "repetitions": 1,
-            "median_s": level["python_full_s"], "iqr_s": 0.0,
-            "throughput_reps_per_s": full_reps / level["python_full_s"],
-        },
-    ]
-    for threads in threads_list:
-        median_s, iqr_s = median_iqr(level["rust_timings"][threads])
-        entries.append({
-            "engine": "rust", "threads": threads, "measured_reps": replications, "repetitions": repetitions,
-            "median_s": median_s, "iqr_s": iqr_s, "throughput_reps_per_s": replications / median_s,
-        })
+    """Pointwise parity tier 1: Rust from_arrays vs Python on identical draws."""
     rows: list[dict[str, Any]] = []
-    for entry in entries:
-        throughput = entry["throughput_reps_per_s"]
-        rows.append({
-            "delay": delay,
-            **entry,
-            "speedup_vs_python_estimator": throughput / py_thr,
-            "speedup_vs_full_python": throughput / full_thr,
-        })
-    parity_rows = [{**row, "n_replications": int(row["n_replications"])} for row in level["parity_rows"]]
-    return rows, parity_rows
-
-
-def build_pooled_rows(
-    levels: list[dict[str, Any]],
-    threads_list: list[int],
-    repetitions: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Pooled rows: time totals over all delay levels, throughput per second."""
-    n_levels = len(levels)
-    replications = int(levels[0]["replications"])
-    python_reps = int(levels[0]["python_reps"])
-    full_reps = int(levels[0]["python_full_reps"])
-    total_reps = replications * n_levels
-    total_py_reps = python_reps * n_levels
-    total_full_reps = full_reps * n_levels
-
-    draw_s = sum(level["draw_s"] for level in levels)
-    py_s = sum(level["python_estimator_s"] for level in levels)
-    full_s = sum(level["python_full_s"] for level in levels)
-    py_thr = total_py_reps / py_s
-    full_thr = total_full_reps / full_s
-
-    entries: list[dict[str, Any]] = [
-        {
-            "engine": "numpy_draws", "threads": None, "measured_reps": total_reps, "repetitions": 1,
-            "median_s": draw_s, "iqr_s": 0.0, "throughput_reps_per_s": total_reps / draw_s,
-        },
-        {
-            "engine": "python_estimator", "threads": None, "measured_reps": total_py_reps, "repetitions": 1,
-            "median_s": py_s, "iqr_s": 0.0, "throughput_reps_per_s": py_thr,
-        },
-        {
-            "engine": "python_full_simulate", "threads": None, "measured_reps": total_full_reps, "repetitions": 1,
-            "median_s": full_s, "iqr_s": 0.0, "throughput_reps_per_s": full_thr,
-        },
-    ]
-    for threads in threads_list:
-        totals = [
-            sum(level["rust_timings"][threads][rep] for level in levels)
-            for rep in range(repetitions)
-        ]
-        median_s, iqr_s = median_iqr(totals)
-        entries.append({
-            "engine": "rust", "threads": threads, "measured_reps": total_reps, "repetitions": repetitions,
-            "median_s": median_s, "iqr_s": iqr_s, "throughput_reps_per_s": total_reps / median_s,
-        })
-    rows: list[dict[str, Any]] = []
-    for entry in entries:
-        throughput = entry["throughput_reps_per_s"]
-        rows.append({
-            "delay": "pooled",
-            **entry,
-            "speedup_vs_python_estimator": throughput / py_thr,
-            "speedup_vs_full_python": throughput / full_thr,
-        })
-    parity_rows: list[dict[str, Any]] = []
+    for k, delay in enumerate(parity_delays):
+        rows_for_delay = nb.draw_delay_rows(config, delay, k, replications=parity_reps)
+        py_est, py_se = nb.reference_batch(rows_for_delay, config)
+        rs_est, rs_se = nb.run_native_batch(rows_for_delay, config, threads=threads)
+        label = _label(delay)
+        for j, method in enumerate(METHODS):
+            rows.append({
+                "delay": label,
+                "method": method,
+                "parameter": "estimate",
+                "n_replications": parity_reps,
+                "max_abs_error": float(np.max(np.abs(py_est[:, j] - rs_est[:, j]))),
+            })
+            rows.append({
+                "delay": label,
+                "method": method,
+                "parameter": "se",
+                "n_replications": parity_reps,
+                "max_abs_error": float(np.max(np.abs(py_se[:, j] - rs_se[:, j]))),
+            })
+    pooled: list[dict[str, Any]] = []
+    total_reps = parity_reps * len(parity_delays)
     for method in METHODS:
         for parameter in ("estimate", "se"):
             matching = [
-                row for row in (r for level in levels for r in level["parity_rows"])
+                row
+                for row in rows
                 if row["method"] == method and row["parameter"] == parameter
             ]
-            parity_rows.append({
-                "delay": "pooled", "method": method, "parameter": parameter,
-                "n_replications": sum(int(row["n_replications"]) for row in matching),
+            pooled.append({
+                "delay": "pooled",
+                "method": method,
+                "parameter": parameter,
+                "n_replications": total_reps,
                 "max_abs_error": max(float(row["max_abs_error"]) for row in matching),
             })
-    return rows, parity_rows
+    return rows, pooled
+
+
+def build_equivalence_rows(
+    py_est_by_delay: list[np.ndarray],
+    py_se_by_delay: list[np.ndarray],
+    native_est_by_delay: list[np.ndarray],
+    native_se_by_delay: list[np.ndarray],
+    delays: list[float],
+    theta: float,
+) -> list[dict[str, Any]]:
+    """Compute bias/coverage comparison statistics from recorded estimates."""
+    rows: list[dict[str, Any]] = []
+    for k, delay in enumerate(delays):
+        label = _label(delay)
+        for j, method in enumerate(METHODS):
+            py_est = np.asarray(py_est_by_delay[k][:, j], dtype=np.float64)
+            py_se = np.asarray(py_se_by_delay[k][:, j], dtype=np.float64)
+            rs_est = np.asarray(native_est_by_delay[k][:, j], dtype=np.float64)
+            rs_se = np.asarray(native_se_by_delay[k][:, j], dtype=np.float64)
+            n_py, n_rs = len(py_est), len(rs_est)
+            py_err = py_est - theta
+            rs_err = rs_est - theta
+            py_bias = float(py_err.mean())
+            rs_bias = float(rs_err.mean())
+            py_bias_se = float(py_err.std(ddof=1) / np.sqrt(n_py)) if n_py > 1 else None
+            rs_bias_se = float(rs_err.std(ddof=1) / np.sqrt(n_rs)) if n_rs > 1 else None
+            py_cov = float(np.mean(np.abs(py_err) <= 1.96 * np.maximum(py_se, 1e-9)))
+            rs_cov = float(np.mean(np.abs(rs_err) <= 1.96 * np.maximum(rs_se, 1e-9)))
+            py_cov_se = float(np.sqrt(py_cov * (1.0 - py_cov) / n_py)) if n_py > 0 else None
+            rs_cov_se = float(np.sqrt(rs_cov * (1.0 - rs_cov) / n_rs)) if n_rs > 0 else None
+            bias_diff = rs_bias - py_bias
+            if py_bias_se is not None and rs_bias_se is not None:
+                bias_diff_se = float(np.sqrt(py_bias_se**2 + rs_bias_se**2))
+            else:
+                bias_diff_se = None
+            bias_diff_z = (
+                float(bias_diff / bias_diff_se) if bias_diff_se and bias_diff_se > 0 else None
+            )
+            cov_diff = rs_cov - py_cov
+            if py_cov_se is not None and rs_cov_se is not None:
+                cov_diff_se = float(np.sqrt(py_cov_se**2 + rs_cov_se**2))
+            else:
+                cov_diff_se = None
+            cov_diff_z = float(cov_diff / cov_diff_se) if cov_diff_se and cov_diff_se > 0 else None
+            rs_bias_z = float(rs_bias / rs_bias_se) if rs_bias_se and rs_bias_se > 0 else None
+            py_bias_z = float(py_bias / py_bias_se) if py_bias_se and py_bias_se > 0 else None
+            rs_cov_z = (
+                float((rs_cov - 0.95) / rs_cov_se) if rs_cov_se and rs_cov_se > 0 else None
+            )
+            rows.append({
+                "delay": label,
+                "method": method,
+                "python_replications": n_py,
+                "native_replications": n_rs,
+                "theta_true": float(theta),
+                "python_bias": py_bias,
+                "python_bias_mc_se": py_bias_se,
+                "python_coverage": py_cov,
+                "python_coverage_mc_se": py_cov_se,
+                "native_bias": rs_bias,
+                "native_bias_mc_se": rs_bias_se,
+                "native_coverage": rs_cov,
+                "native_coverage_mc_se": rs_cov_se,
+                "bias_diff": bias_diff,
+                "bias_diff_se": bias_diff_se,
+                "bias_diff_z": bias_diff_z,
+                "coverage_diff": cov_diff,
+                "coverage_diff_se": cov_diff_se,
+                "coverage_diff_z": cov_diff_z,
+                "python_bias_z_vs_truth": py_bias_z,
+                "native_bias_z_vs_truth": rs_bias_z,
+                "native_coverage_z_vs_0_95": rs_cov_z,
+            })
+    return rows
+
+
+def _group_summary_rows(
+    trials: list[dict[str, Any]],
+    delays: list[float],
+    threads_list: list[int],
+    diagnostic_threads: list[int],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Turn raw trial rows into pooled and per-delay summary rows."""
+    grouped: dict[tuple[str, str, str, int | None], list[dict[str, Any]]] = {}
+    for row in trials:
+        key = (row["stage"], row["engine"], row["delay"], row["threads"])
+        grouped.setdefault(key, []).append(row)
+
+    def make_row(key: tuple[str, str, str, int | None], py_ref_median: float | None) -> dict[str, Any]:
+        stage, engine, delay, threads = key
+        rows = sorted(grouped[key], key=lambda item: item["trial"])
+        measured = sorted({int(item["measured_reps"]) for item in rows})
+        if len(measured) != 1:
+            raise RuntimeError(f"inconsistent measured replications for {key}: {measured}")
+        measured_reps = measured[0]
+        median, iqr, minimum, maximum = median_iqr([float(item["seconds"]) for item in rows])
+        throughput = measured_reps / median if median > 0 else float("inf")
+        speedup: float | None = None
+        if stage == STAGE_E2E:
+            if engine == "python_full":
+                speedup = 1.0
+            else:
+                if py_ref_median is None or median <= 0:
+                    raise RuntimeError(f"missing python reference median for {key}")
+                speedup = py_ref_median / median
+        return {
+            "stage": stage,
+            "delay": delay,
+            "engine": engine,
+            "threads": _thread_value(threads),
+            "measured_reps_total": measured_reps,
+            "timed_trials": len(rows),
+            "median_s": median,
+            "iqr_s": iqr,
+            "min_s": minimum,
+            "max_s": maximum,
+            "throughput_reps_per_s": throughput,
+            "speedup_vs_python_full": speedup,
+        }
+
+    pooled_rows: list[dict[str, Any]] = []
+    by_delay_rows: list[dict[str, Any]] = []
+
+    # End-to-end pooled rows: Python reference first.
+    py_pooled_key = (STAGE_E2E, "python_full", "pooled", None)
+    py_pooled_median = median_iqr(
+        [float(r["seconds"]) for r in sorted(grouped[py_pooled_key], key=lambda r: r["trial"])]
+    )[0]
+    pooled_rows.append(make_row(py_pooled_key, py_pooled_median))
+    for threads in threads_list:
+        key = (STAGE_E2E, "rust_native_e2e", "pooled", threads)
+        pooled_rows.append(make_row(key, py_pooled_median))
+
+    # Diagnostic pooled rows separated by stage.
+    pooled_rows.append(make_row((STAGE_DIAGNOSTIC, "numpy_draws", "pooled", None), None))
+    for threads in diagnostic_threads:
+        pooled_rows.append(make_row((STAGE_DIAGNOSTIC, "rust_from_arrays", "pooled", threads), None))
+
+    # Per-delay rows ordered by delay level.
+    for delay in delays:
+        label = _label(delay)
+        py_key = (STAGE_E2E, "python_full", label, None)
+        py_median = median_iqr(
+            [float(r["seconds"]) for r in sorted(grouped[py_key], key=lambda r: r["trial"])]
+        )[0]
+        row = make_row(py_key, py_median)
+        row["delay"] = label
+        by_delay_rows.append(row)
+        for threads in threads_list:
+            row = make_row((STAGE_E2E, "rust_native_e2e", label, threads), py_median)
+            row["delay"] = label
+            by_delay_rows.append(row)
+        row = make_row((STAGE_DIAGNOSTIC, "numpy_draws", label, None), None)
+        row["delay"] = label
+        by_delay_rows.append(row)
+        for threads in diagnostic_threads:
+            row = make_row((STAGE_DIAGNOSTIC, "rust_from_arrays", label, threads), None)
+            row["delay"] = label
+            by_delay_rows.append(row)
+
+    return pooled_rows, by_delay_rows
 
 
 # ---------------------------------------------------------------------------
@@ -611,171 +752,316 @@ def _figure_bytes(fig: plt.Figure) -> bytes:
     return buffer.getvalue()
 
 
-def _pooled(summary_rows: list[dict[str, Any]], engine: str, threads: int | None = None) -> dict[str, Any]:
+def _pooled_row(
+    summary_rows: list[dict[str, Any]], stage: str, engine: str, threads: int | None = None
+) -> dict[str, Any]:
     for row in summary_rows:
-        if row["delay"] == "pooled" and row["engine"] == engine and (threads is None or row["threads"] == threads):
+        if (
+            row["stage"] == stage
+            and row["engine"] == engine
+            and (threads is None or str(row["threads"]) == str(threads))
+        ):
             return row
-    raise KeyError((engine, threads))
+    raise KeyError((stage, engine, threads))
 
 
-def plot_speedup(summary_rows: list[dict[str, Any]]) -> bytes:
-    _apply_style()
-    rust_rows = sorted(
-        (row for row in summary_rows if row["delay"] == "pooled" and row["engine"] == "rust"),
-        key=lambda row: row["threads"],
+def _scope_subtitle(meta: dict[str, Any]) -> str:
+    total = meta["replications"] * len(meta["delays"])
+    return (
+        f"n = {meta['population']:,}; R = {meta['replications']:,}/level x {len(meta['delays'])} "
+        f"delay levels = {total:,} replications measured per engine per trial (no subset extrapolation); "
+        f"{meta['python_repetitions']} Python trials, {meta['rust_repetitions']} Rust trials per level."
     )
-    py_row = _pooled(summary_rows, "python_estimator")
-    full_row = _pooled(summary_rows, "python_full_simulate")
-    py_thr = py_row["throughput_reps_per_s"]
-    full_thr = full_row["throughput_reps_per_s"]
 
+
+def plot_end_to_end_speedup(summary_rows: list[dict[str, Any]], meta: dict[str, Any]) -> bytes:
+    _apply_style()
+    py_row = _pooled_row(summary_rows, STAGE_E2E, "python_full")
+    py_median = float(py_row["median_s"])
+    rust_rows = sorted(
+        (row for row in summary_rows if row["stage"] == STAGE_E2E and row["engine"] == "rust_native_e2e"),
+        key=lambda row: int(row["threads"]),
+    )
     labels = [str(row["threads"]) for row in rust_rows]
     x = np.arange(len(rust_rows), dtype=np.float64)
-    throughput = np.array([row["throughput_reps_per_s"] for row in rust_rows])
-    median_s = np.array([row["median_s"] for row in rust_rows])
-    iqr_s = np.array([row["iqr_s"] for row in rust_rows])
-    reps = np.array([row["measured_reps"] for row in rust_rows], dtype=np.float64)
-    speedups = np.array([row["speedup_vs_python_estimator"] for row in rust_rows])
-    t_low = np.maximum(median_s - iqr_s / 2.0, median_s * 0.5)
-    t_high = median_s + iqr_s / 2.0
-    yerr = np.vstack([throughput - reps / t_high, reps / t_low - throughput])
+    speedup = np.array([float(row["speedup_vs_python_full"]) for row in rust_rows])
+    low = np.array([py_median / float(row["max_s"]) for row in rust_rows])
+    high = np.array([py_median / float(row["min_s"]) for row in rust_rows])
+    yerr = np.vstack([np.maximum(speedup - low, 0.0), np.maximum(high - speedup, 0.0)])
+
+    fig, ax = plt.subplots(figsize=(8.6, 4.7), facecolor="#FFFFFF")
+    _style_axis(ax)
+    bars = ax.bar(x, speedup, width=0.58, color=NAVY, zorder=3, label="Rust native e2e (median)")
+    ax.errorbar(x, speedup, yerr=yerr, fmt="none", ecolor=INK, elinewidth=1.1, capsize=4, zorder=4)
+    ax.axhline(1.0, color=TERRA, linestyle="--", linewidth=1.3, zorder=2)
+    ax.set_xticks(x, labels)
+    ax.set_xlim(-0.6, len(x) - 0.4)
+    ax.set_xlabel("Worker threads (Rayon pool)")
+    ax.set_ylabel("End-to-end speedup vs Python full")
+    ax.set_title(
+        "Matched-scope end-to-end speedup (draw + estimate)",
+        loc="left",
+        fontsize=11.0,
+        fontweight="bold",
+        pad=8,
+    )
+    for bar, value, high_value in zip(bars, speedup, high):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            max(value, high_value) * 1.03,
+            f"x{value:.1f}",
+            ha="center",
+            va="bottom",
+            fontsize=8.6,
+            color=INK,
+            fontweight="bold",
+        )
+    ax.set_ylim(0.0, max(float(high.max()), 1.0) * 1.22)
+    handles = [
+        Patch(facecolor=NAVY),
+        Line2D([0], [0], color=TERRA, linestyle="--", linewidth=1.3),
+    ]
+    ax.legend(
+        handles,
+        [
+            f"Rust native e2e (median, min-max trial ratio); Python median {py_median:.2f} s",
+            "Python full end-to-end draw + estimate (1.0x)",
+        ],
+        loc="upper left",
+        frameon=False,
+        fontsize=7.8,
+    )
+    fig.text(0.01, -0.01, _scope_subtitle(meta), fontsize=7.4, color=MUTED)
+    fig.tight_layout()
+    return _figure_bytes(fig)
+
+
+def plot_end_to_end_throughput(summary_rows: list[dict[str, Any]], meta: dict[str, Any]) -> bytes:
+    _apply_style()
+    py_row = _pooled_row(summary_rows, STAGE_E2E, "python_full")
+    py_tput = float(py_row["throughput_reps_per_s"])
+    rust_rows = sorted(
+        (row for row in summary_rows if row["stage"] == STAGE_E2E and row["engine"] == "rust_native_e2e"),
+        key=lambda row: int(row["threads"]),
+    )
+    labels = [str(row["threads"]) for row in rust_rows]
+    x = np.arange(len(rust_rows), dtype=np.float64)
+    tput = np.array([float(row["throughput_reps_per_s"]) for row in rust_rows])
+    reps = np.array([float(row["measured_reps_total"]) for row in rust_rows])
+    low = reps / np.array([float(row["max_s"]) for row in rust_rows])
+    high = reps / np.array([float(row["min_s"]) for row in rust_rows])
+    yerr = np.vstack([np.maximum(tput - low, 0.0), np.maximum(high - tput, 0.0)])
+
+    diag_draw = _pooled_row(summary_rows, STAGE_DIAGNOSTIC, "numpy_draws")
+    diag_threads = sorted(
+        int(row["threads"]) for row in summary_rows
+        if row["stage"] == STAGE_DIAGNOSTIC and row["engine"] == "rust_from_arrays"
+    )
+    diag_rows = [_pooled_row(summary_rows, STAGE_DIAGNOSTIC, "rust_from_arrays", t) for t in diag_threads]
+    diag_labels = ["NumPy\ndraws only"] + [f"Rust from_arrays\n{t} threads" for t in diag_threads]
+    diag_values = [float(diag_draw["throughput_reps_per_s"])] + [
+        float(row["throughput_reps_per_s"]) for row in diag_rows
+    ]
+    diag_colors = [AMBER] + [TEAL] * len(diag_rows)
+    diag_x = np.arange(len(diag_labels), dtype=np.float64)
 
     fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(10.6, 4.3), facecolor="#FFFFFF", gridspec_kw={"width_ratios": [1.45, 1.0]}
+        1, 2, figsize=(11.4, 4.6), facecolor="#FFFFFF", gridspec_kw={"width_ratios": [1.25, 1.0]}
     )
     _style_axis(ax1)
     _style_axis(ax2)
 
-    ax1.bar(x, throughput, width=0.58, color=NAVY, zorder=3, label="Rust kernel (median)")
-    ax1.errorbar(x, throughput, yerr=yerr, fmt="none", ecolor=INK, elinewidth=1.1, capsize=4, zorder=4)
+    ax1.bar(x, tput, width=0.58, color=NAVY, zorder=3)
+    ax1.errorbar(x, tput, yerr=yerr, fmt="none", ecolor=INK, elinewidth=1.1, capsize=4, zorder=4)
+    ax1.axhline(py_tput, color=TERRA, linestyle="--", linewidth=1.35, zorder=2)
     ax1.set_yscale("log")
     ax1.set_xticks(x, labels)
     ax1.set_xlim(-0.6, len(x) - 0.4)
     ax1.set_xlabel("Worker threads (Rayon pool)")
-    ax1.set_ylabel("Estimator throughput (replications / s, log scale)")
-    ax1.set_title("Estimator throughput by thread count", loc="left", fontsize=10.5, fontweight="bold", pad=8)
-
-    ax1.axhline(py_thr, color=TERRA, linestyle="--", linewidth=1.3, zorder=2)
-    ax1.axhline(full_thr, color=TEAL, linestyle=":", linewidth=1.4, zorder=2)
-    legend_handles = [
+    ax1.set_ylabel("Throughput (replications / s, log scale)")
+    ax1.set_title(
+        "Matched end-to-end throughput (draw + estimate)",
+        loc="left",
+        fontsize=10.5,
+        fontweight="bold",
+        pad=8,
+    )
+    for xi, value in zip(x, tput):
+        ax1.text(xi, value * 1.12, f"{value:,.0f}", ha="center", va="bottom", fontsize=7.8, color=INK)
+    handles = [
         Patch(facecolor=NAVY),
-        Line2D([0], [0], color=TERRA, linestyle="--", linewidth=1.3),
-        Line2D([0], [0], color=TEAL, linestyle=":", linewidth=1.4),
+        Line2D([0], [0], color=TERRA, linestyle="--", linewidth=1.35),
     ]
-    legend_labels = [
-        "Rust kernel (median, IQR)",
-        f"Python estimators only: {py_thr:,.1f}/s",
-        f"Full Python simulate_replication: {full_thr:,.1f}/s",
+    ax1.legend(
+        handles,
+        [
+            "Rust native e2e (median, min-max)",
+            f"Python full end-to-end: {py_tput:,.0f} reps/s",
+        ],
+        loc="upper left",
+        frameon=False,
+        fontsize=7.8,
+    )
+    ax1.set_ylim(min(py_tput, float(low.min())) * 0.55, max(float(high.max()), py_tput) * 3.0)
+
+    ax2.bar(diag_x, diag_values, width=0.58, color=diag_colors, zorder=3)
+    ax2.axhline(py_tput, color=TERRA, linestyle="--", linewidth=1.25, zorder=2)
+    ax2.set_yscale("log")
+    ax2.set_xticks(diag_x, diag_labels)
+    ax2.set_xlim(-0.6, len(diag_x) - 0.4)
+    ax2.set_ylabel("Throughput (replications / s, log scale)")
+    ax2.set_title(
+        "Diagnostic only: pre-drawn array stages",
+        loc="left",
+        fontsize=10.5,
+        fontweight="bold",
+        pad=8,
+    )
+    for xi, value in zip(diag_x, diag_values):
+        ax2.text(xi, value * 1.14, f"{value:,.0f}", ha="center", va="bottom", fontsize=7.8, color=INK)
+    ax2.set_ylim(min(min(diag_values), py_tput) * 0.55, max(max(diag_values), py_tput) * 3.2)
+    diag_handles = [
+        Patch(facecolor=AMBER),
+        Patch(facecolor=TEAL),
+        Line2D([0], [0], color=TERRA, linestyle="--", linewidth=1.25),
     ]
-    ax1.legend(legend_handles, legend_labels, loc="upper left", frameon=False, fontsize=8.0)
-    for xi, value, row in zip(x, throughput, rust_rows):
-        ax1.text(
-            xi, value * 1.14, f"x{row['speedup_vs_python_estimator']:.0f}",
-            ha="center", va="bottom", fontsize=8.3, color=INK, fontweight="bold",
-        )
-    ymin = max(min(throughput.min(), full_thr) / 2.2, 1e-3)
-    ymax = throughput.max() * 4.5
-    ax1.set_ylim(ymin, ymax)
-
-    ax2.bar(x, speedups, width=0.58, color=TEAL, zorder=3)
-    ax2.set_xticks(x, labels)
-    ax2.set_xlim(-0.6, len(x) - 0.4)
-    ax2.set_xlabel("Worker threads (Rayon pool)")
-    ax2.set_ylabel("Throughput ratio vs Python estimators")
-    ax2.set_title("Estimator-stage speedup", loc="left", fontsize=10.5, fontweight="bold", pad=8)
-    ax2.set_ylim(0.0, speedups.max() * 1.22)
-    for xi, value in zip(x, speedups):
-        ax2.text(xi, value * 1.03, f"x{value:.0f}", ha="center", va="bottom", fontsize=8.3, color=INK, fontweight="bold")
-
-    fig.tight_layout(w_pad=1.6)
+    ax2.legend(
+        diag_handles,
+        [
+            "NumPy draws only (shared input stage)",
+            "Rust from_arrays estimators only",
+            f"Python full end-to-end: {py_tput:,.0f} reps/s",
+        ],
+        loc="upper left",
+        frameon=False,
+        fontsize=7.2,
+    )
+    fig.text(0.01, -0.01, _scope_subtitle(meta), fontsize=7.4, color=MUTED)
+    fig.tight_layout(w_pad=1.8)
     return _figure_bytes(fig)
 
 
-def plot_parity_scaling(summary_rows: list[dict[str, Any]], parity_rows: list[dict[str, Any]]) -> bytes:
+def plot_native_equivalence(equiv_rows: list[dict[str, Any]], meta: dict[str, Any]) -> bytes:
     _apply_style()
-    pooled = [row for row in parity_rows if row["delay"] == "pooled"]
-    methods = list(METHODS)
-    floor = 1e-17
-    est_err = [
-        max(float(row["max_abs_error"]) for row in pooled if row["method"] == m and row["parameter"] == "estimate")
-        for m in methods
-    ]
-    se_err = [
-        max(float(row["max_abs_error"]) for row in pooled if row["method"] == m and row["parameter"] == "se")
-        for m in methods
+    delays = [float(d) for d in meta["delays"]]
+    lookup = {(str(row["delay"]), str(row["method"])): row for row in equiv_rows}
+    methods_plot = ["ipw", "dr", "calibrated"]
+    method_labels = {"ipw": "IPW", "dr": "DR (AIPW)", "calibrated": "Calibrated KM"}
+    colors = DELAY_COLORS[: len(delays)] if len(delays) <= len(DELAY_COLORS) else [
+        plt.cm.viridis(i / max(len(delays) - 1, 1)) for i in range(len(delays))
     ]
 
-    rust_rows = sorted(
-        (row for row in summary_rows if row["delay"] == "pooled" and row["engine"] == "rust"),
-        key=lambda row: row["threads"],
-    )
-    threads = np.array([row["threads"] for row in rust_rows], dtype=np.float64)
-    throughput = np.array([row["throughput_reps_per_s"] for row in rust_rows])
-    speedup = throughput / throughput[0]
-    efficiency = speedup / threads
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 4.4), facecolor="#FFFFFF")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.6, 4.7), facecolor="#FFFFFF")
     _style_axis(ax1)
     _style_axis(ax2)
 
-    y = np.arange(len(methods), dtype=np.float64)
-    height = 0.36
-    ax1.barh(y + height / 2, np.maximum(est_err, floor), height, color=NAVY, zorder=3, label="Estimate")
-    ax1.barh(y - height / 2, np.maximum(se_err, floor), height, color=TEAL, zorder=3, label="Standard error")
-    ax1.axvline(PARITY_TOLERANCE, color=TERRA, linestyle="--", linewidth=1.25, zorder=4)
-    ax1.text(
-        PARITY_TOLERANCE * 0.72, -0.44, "parity tolerance 1e-12",
-        ha="right", va="top", fontsize=8.0, color=TERRA,
+    # Left: bias vs analytic theta with +-4 MC SE error bars.
+    offsets = np.linspace(-0.27, 0.27, len(delays)) if len(delays) > 1 else np.array([0.0])
+    for mi, method in enumerate(methods_plot):
+        for di, delay in enumerate(delays):
+            row = lookup[(_label(delay), method)]
+            color = colors[di]
+            x_py = mi + offsets[di] + 0.032
+            x_rs = mi + offsets[di] - 0.032
+            py_se = row["python_bias_mc_se"] or 0.0
+            rs_se = row["native_bias_mc_se"] or 0.0
+            ax1.errorbar(
+                x_py, float(row["python_bias"]), yerr=4.0 * float(py_se),
+                fmt="s", color=color, mfc="white", mec=color, ms=5.0,
+                capsize=2.0, elinewidth=1.1, zorder=3,
+            )
+            ax1.errorbar(
+                x_rs, float(row["native_bias"]), yerr=4.0 * float(rs_se),
+                fmt="o", color=color, mfc=color, mec=color, ms=5.2,
+                capsize=2.0, elinewidth=1.1, zorder=3,
+            )
+    ax1.axhline(0.0, color=MUTED, linestyle=":", linewidth=0.9, zorder=1)
+    ax1.set_xticks(np.arange(len(methods_plot)), [method_labels[m] for m in methods_plot])
+    ax1.set_xlim(-0.55, len(methods_plot) - 0.45)
+    ax1.set_ylabel("Bias vs analytic truth (mean estimate - theta)")
+    ax1.set_title(
+        "Bias vs analytic truth (+-4 MC SE)",
+        loc="left",
+        fontsize=10.5,
+        fontweight="bold",
+        pad=8,
     )
-    for yi, ev, sv in zip(y, est_err, se_err):
-        if ev == 0.0 and sv == 0.0:
-            ax1.text(floor * 3.2, yi, "both exact (0)", ha="left", va="center", fontsize=7.8, color=INK)
-            continue
-        for offset, value in ((height / 2, ev), (-height / 2, sv)):
-            label = "0 (exact)" if value == 0.0 else f"{value:.2e}"
-            ax1.text(max(value, floor) * 2.0, yi + offset, label, ha="left", va="center", fontsize=7.6, color=INK)
-    ax1.set_xscale("log")
-    ax1.set_xlim(1e-18, 1e-9)
-    ax1.set_ylim(len(methods) - 0.45, -0.55)
-    ax1.set_yticks(y, [m.capitalize() for m in methods])
-    ax1.grid(False, axis="y")
-    ax1.grid(True, axis="x", color=GRID, linewidth=0.7, zorder=0)
-    ax1.set_xlabel("Max |Rust - Python| on identical draws (log scale)")
-    ax1.set_ylabel("Estimator")
-    ax1.set_title("Pointwise parity with Python reference", loc="left", fontsize=10.5, fontweight="bold", pad=8)
-    ax1.legend(loc="lower right", frameon=False, fontsize=8.2)
+    legend_handles = [
+        Line2D([0], [0], marker="o", color=colors[di], linestyle="", markersize=5.2,
+               label=f"delay {_label(delay)}")
+        for di, delay in enumerate(delays)
+    ]
+    legend_handles.extend([
+        Line2D([0], [0], marker="o", color=MUTED, linestyle="", markersize=5.2,
+               label="Native Philox"),
+        Line2D([0], [0], marker="s", color=MUTED, markerfacecolor="white",
+               linestyle="", markersize=5.2, label="Python NumPy"),
+    ])
+    ax1.legend(handles=legend_handles, loc="lower left", frameon=False, fontsize=7.2, ncol=2)
 
-    line_speedup, = ax2.plot(
-        threads, speedup, color=NAVY, marker="o", linewidth=2.0, markersize=5.5, label="Speedup vs 1 thread", zorder=4
+    # Right: empirical coverage vs 0.95 nominal with MC band.
+    x = np.arange(len(delays), dtype=np.float64)
+    min_reps = min(
+        int(lookup[(_label(delay), method)]["python_replications"])
+        for delay in delays
+        for method in methods_plot
     )
-    line_ideal, = ax2.plot(
-        threads, threads, color=MUTED, linestyle="--", linewidth=1.0, label="Ideal linear", zorder=2
+    band = 1.96 * float(np.sqrt(0.95 * 0.05 / min_reps))
+    ax2.axhspan(0.95 - band, 0.95 + band, color=GRID, alpha=0.75, zorder=1)
+    ax2.axhline(0.95, color=INK, linestyle=":", linewidth=1.0, zorder=2)
+    method_colors = {"ipw": NAVY, "dr": TEAL, "calibrated": TERRA}
+    for method in methods_plot:
+        color = method_colors[method]
+        py_cov = [float(lookup[(_label(delay), method)]["python_coverage"]) for delay in delays]
+        rs_cov = [float(lookup[(_label(delay), method)]["native_coverage"]) for delay in delays]
+        ax2.plot(
+            x + 0.025, py_cov, color=color, linestyle="--", marker="s", mfc="white",
+            mec=color, markersize=5.0, linewidth=1.3, zorder=3,
+        )
+        ax2.plot(
+            x - 0.025, rs_cov, color=color, linestyle="-", marker="o", mfc=color,
+            mec=color, markersize=5.2, linewidth=1.4, zorder=4,
+        )
+    ax2.set_xticks(x, [_label(delay) for delay in delays])
+    ax2.set_xlabel("Follow-up dropout delay")
+    ax2.set_ylabel("Empirical 95% CI coverage")
+    ax2.set_title(
+        "Empirical coverage (native vs Python DGP)",
+        loc="left",
+        fontsize=10.5,
+        fontweight="bold",
+        pad=8,
     )
-    ax2.set_xscale("log", base=2)
-    ax2.set_xticks(threads, [str(int(t)) for t in threads])
-    ax2.minorticks_off()
-    ax2.set_xlabel("Worker threads (Rayon pool)")
-    ax2.set_ylabel("Speedup vs 1 thread")
-    ax2.set_title("Parallel scaling (pooled estimator stage)", loc="left", fontsize=10.5, fontweight="bold", pad=8)
-    ax2.set_ylim(0.0, max(threads.max(), speedup.max()) * 1.12)
+    cov_values = [
+        float(lookup[(_label(delay), method)][field])
+        for delay in delays
+        for method in methods_plot
+        for field in ("python_coverage", "native_coverage")
+    ]
+    lo = min(min(cov_values), 0.95 - band)
+    hi = max(max(cov_values), 0.95 + band)
+    margin = max((hi - lo) * 0.12, 0.01)
+    ax2.set_ylim(max(0.0, lo - margin), min(1.02, hi + margin))
+    cov_handles = [
+        Line2D([0], [0], color=method_colors[m], linewidth=1.5, label=method_labels[m])
+        for m in methods_plot
+    ]
+    cov_handles.extend([
+        Line2D([0], [0], color=MUTED, linestyle="--", marker="s", mfc="white",
+               markersize=5.0, label="Python NumPy"),
+        Line2D([0], [0], color=MUTED, linestyle="-", marker="o", markersize=5.0,
+               label="Native Philox"),
+        Patch(facecolor=GRID, alpha=0.75, label="0.95 +- 1.96 MC SE"),
+    ])
+    ax2.legend(handles=cov_handles, loc="lower left", frameon=False, fontsize=7.0, ncol=2)
 
-    ax2b = ax2.twinx()
-    ax2b.spines["top"].set_visible(False)
-    line_eff, = ax2b.plot(
-        threads, efficiency, color=TEAL, marker="s", linestyle="-.", linewidth=1.7, markersize=4.8,
-        label="Efficiency (speedup / threads)", zorder=3,
+    subtitle = (
+        f"Python R = {min_reps:,}; native R = {min_reps:,} replications per delay; "
+        f"{len(delays)} delay levels; coverage band uses R = {min_reps:,} "
+        "(native and Python share the same replication count per level)."
     )
-    ax2b.set_ylim(0.0, 1.12)
-    ax2b.set_ylabel("Parallel efficiency", color=TEAL)
-    ax2b.tick_params(axis="y", colors=TEAL)
-    for spine in ("left", "bottom", "right"):
-        ax2b.spines[spine].set_visible(False)
-    ax2b.grid(False)
-
-    handles = [line_speedup, line_ideal, line_eff]
-    ax2.legend(handles, [h.get_label() for h in handles], loc="lower right", frameon=False, fontsize=8.0)
-
-    fig.tight_layout(w_pad=2.4)
+    fig.text(0.01, -0.01, subtitle, fontsize=7.4, color=MUTED)
+    fig.tight_layout(w_pad=2.2)
     return _figure_bytes(fig)
 
 
@@ -793,109 +1079,453 @@ def main(argv: list[str] | None = None) -> int:
     delays = (
         [float(value) for value in args.delays.split(",") if value.strip()]
         if args.delays is not None
-        else list(defaults["delays"])
+        else [float(value) for value in defaults["delays"]]
     )
     threads_list = (
         [int(value) for value in args.threads.split(",") if value.strip()]
         if args.threads is not None
-        else list(defaults["threads"])
+        else [int(value) for value in defaults["threads"]]
     )
     threads_list = sorted(set(threads_list))
-    replications = int(args.replications if args.replications is not None else defaults["replications"])
-    repetitions = int(args.repetitions if args.repetitions is not None else defaults["repetitions"])
-    python_reps = int(args.python_reps if args.python_reps is not None else defaults["python_reps"])
-    python_full_reps = int(
-        args.python_full_reps if args.python_full_reps is not None else defaults["python_full_reps"]
+    replications = int(
+        args.replications if args.replications is not None else defaults["replications"]
     )
-    warmup_reps = int(args.warmup_reps)
+    repetitions = int(args.repetitions if args.repetitions is not None else defaults["repetitions"])
+    python_repetitions = int(
+        args.python_repetitions
+        if args.python_repetitions is not None
+        else defaults["python_repetitions"]
+    )
+    parity_reps = int(args.parity_reps if args.parity_reps is not None else defaults["parity_reps"])
+    parity_delays = [float(value) for value in defaults["parity_delays"]]
+    diagnostic_threads = sorted({int(value) for value in defaults["diagnostic_threads"]})
+    warmup_reps = int(defaults["warmup_reps"])
 
-    if replications < 1 or repetitions < 1 or warmup_reps < 1:
-        raise ValueError("replications, repetitions, and warmup-reps must be at least 1")
-    if not 1 <= python_full_reps <= python_reps <= replications:
-        raise ValueError("require 1 <= python-full-reps <= python-reps <= replications")
-    if not delays:
-        raise ValueError("at least one delay level is required")
-    if not threads_list or any(t < 1 or t > 64 for t in threads_list):
-        raise ValueError("threads must be integers between 1 and 64")
+    if replications < 1 or repetitions < 1 or python_repetitions < 1 or parity_reps < 1:
+        raise ValueError("replications, repetitions, python-repetitions, parity-reps must be >= 1")
+    if not delays or any(not np.isfinite(delay) or not 0.0 <= delay < 1.0 for delay in delays):
+        raise ValueError("delays must be finite values in [0, 1)")
+    if not threads_list or any(t < 1 or t > nb.MAX_NATIVE_THREADS for t in threads_list):
+        raise ValueError(f"threads must be integers between 1 and {nb.MAX_NATIVE_THREADS}")
+    if any(t < 1 or t > nb.MAX_NATIVE_THREADS for t in diagnostic_threads):
+        raise ValueError("diagnostic threads out of range")
+
+    base_seed = int(config["seed"])
+    population = int(config["population"])
+    horizon = float(config["horizon"])
+    n_bins = int(config["n_bins"])
+    total_reps = replications * len(delays)
 
     started_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     theta = float(true_theta(config))
-    print(f"Native benchmark ({'smoke' if args.smoke else 'full'}): delays={delays}, R={replications}, "
-          f"threads={threads_list}, repetitions={repetitions}, python_reps={python_reps}, "
-          f"python_full_reps={python_full_reps}, theta_true={theta:.6f}")
+    print(
+        f"Matched-scope native benchmark ({'smoke' if args.smoke else 'full'}): "
+        f"delays={delays}, R={replications} per level ({total_reps} total), threads={threads_list}, "
+        f"rust_repetitions={repetitions}, python_repetitions={python_repetitions}, "
+        f"parity={parity_reps} x {len(parity_delays)} delays, theta_true={theta:.6f}"
+    )
 
-    levels: list[dict[str, Any]] = []
-    all_summary: list[dict[str, Any]] = []
-    all_parity: list[dict[str, Any]] = []
-    all_raw: list[dict[str, Any]] = []
-    output_hashes: dict[str, str] = {}
-
-    for k, delay in enumerate(delays):
-        level = run_level(
-            config,
-            native,
-            float(delay),
-            k,
-            replications=replications,
-            python_reps=python_reps,
-            python_full_reps=python_full_reps,
-            threads_list=threads_list,
-            repetitions=repetitions,
-            warmup_reps=warmup_reps,
-        )
-        levels.append(level)
-        summary_rows, parity_rows = build_summary_rows(level, threads_list, repetitions)
-        all_summary.extend(summary_rows)
-        all_parity.extend(parity_rows)
-        all_raw.extend(level["raw_rows"])
-        output_hashes[level["delay_label"]] = level["output_hash"]
-        rust_bits = ", ".join(
-            f"t={t}: {level['rust_timings'][t][0]:.4f}s" for t in threads_list
-        )
-        max_parity = max(float(row["max_abs_error"]) for row in level["parity_rows"])
-        print(
-            f"  delay {delay:>5}: draw={level['draw_s']:.3f}s | py_est({python_reps})={level['python_estimator_s']:.3f}s"
-            f" | py_full({python_full_reps})={level['python_full_s']:.3f}s | rust {rust_bits} |"
-            f" max parity err={max_parity:.2e}"
-        )
-
-    pooled_summary, pooled_parity = build_pooled_rows(levels, threads_list, repetitions)
-    all_summary.extend(pooled_summary)
-    all_parity.extend(pooled_parity)
-
-    summary_fields = [
-        "delay", "engine", "threads", "measured_reps", "repetitions", "median_s", "iqr_s",
-        "throughput_reps_per_s", "speedup_vs_python_estimator", "speedup_vs_full_python",
+    # Shared-scope consistency check: draw + estimate matches simulate_replication
+    # exactly once theta is computed once outside the timed region.
+    sample_seed = base_seed
+    sample_row = draw_replication_inputs(config, delays[0], sample_seed)
+    sample_raw = estimate_from_inputs(
+        sample_row["channel"],
+        sample_row["z"],
+        sample_row["selected"],
+        sample_row["observed_time"],
+        sample_row["observed_event"],
+        config,
+    )
+    reference = simulate_replication(config, delays[0], sample_seed)
+    scope_fields = [
+        f"{method}_{suffix}" for method in METHODS for suffix in ("est", "se")
     ]
-    raw_fields = ["delay", "engine", "threads", "repetition", "measured_reps", "seconds", "phase"]
+    matched_scope_exact = bool(
+        abs(reference["theta_true"] - theta) == 0.0
+        and all(sample_raw[field] == reference[field] for field in scope_fields)
+    )
+    if not matched_scope_exact:
+        raise RuntimeError("Python draw + estimate path does not match simulate_replication")
+
+    trials: list[dict[str, Any]] = []
+    py_est_by_delay: list[np.ndarray | None] = [None] * len(delays)
+    py_se_by_delay: list[np.ndarray | None] = [None] * len(delays)
+
+    # --- 1) Python full end-to-end (draw + all four estimators + SEs) ---
+    for k, delay in enumerate(delays):
+        label = _label(delay)
+        for trial_index in range(python_repetitions):
+            collect = trial_index == 0
+            elapsed, est_arr, se_arr = _python_level_trial(
+                config, delay, k, replications, base_seed, collect=collect
+            )
+            _record(
+                trials,
+                stage=STAGE_E2E,
+                engine="python_full",
+                delay=label,
+                threads=None,
+                trial_index=trial_index,
+                measured_reps=replications,
+                seconds=elapsed,
+            )
+            if collect and est_arr is not None and se_arr is not None:
+                py_est_by_delay[k] = est_arr
+                py_se_by_delay[k] = se_arr
+        print(f"  python_full delay={label}: {python_repetitions} trials recorded")
+    for trial_index in range(python_repetitions):
+        total_seconds = sum(
+            row["seconds"]
+            for row in trials
+            if row["stage"] == STAGE_E2E
+            and row["engine"] == "python_full"
+            and row["threads"] is None
+            and row["trial"] == trial_index
+        )
+        _record(
+            trials,
+            stage=STAGE_E2E,
+            engine="python_full",
+            delay="pooled",
+            threads=None,
+            trial_index=trial_index,
+            measured_reps=total_reps,
+            seconds=total_seconds,
+        )
+
+    # --- 2) Rust native fused e2e (Philox draws + estimators) ---
+    reference_thread = min(threads_list)
+    native_est_by_delay: list[np.ndarray | None] = [None] * len(delays)
+    native_se_by_delay: list[np.ndarray | None] = [None] * len(delays)
+    e2e_first_pass: dict[tuple[int, str], tuple[np.ndarray, np.ndarray]] = {}
+    e2e_digests: dict[tuple[int, str], str] = {}
+    warmup_count = max(1, min(warmup_reps, replications))
+
+    for threads in threads_list:
+        warm_kwargs = _native_e2e_base_kwargs(config, warmup_count, base_seed, threads)
+        warm_kwargs["delays"] = [delays[0]]
+        native.run_native_e2e(**warm_kwargs)
+        for k, delay in enumerate(delays):
+            label = _label(delay)
+            call_kwargs = _native_e2e_base_kwargs(config, replications, base_seed, threads)
+            call_kwargs["delays"] = [delay]
+            for trial_index in range(repetitions):
+                started = time.perf_counter()
+                result = native.run_native_e2e(**call_kwargs)
+                elapsed = time.perf_counter() - started
+                _record(
+                    trials,
+                    stage=STAGE_E2E,
+                    engine="rust_native_e2e",
+                    delay=label,
+                    threads=threads,
+                    trial_index=trial_index,
+                    measured_reps=replications,
+                    seconds=elapsed,
+                )
+                if trial_index == 0:
+                    est = np.asarray(result["estimates"][0], dtype=np.float64)
+                    se = np.asarray(result["standard_errors"][0], dtype=np.float64)
+                    e2e_first_pass[(threads, label)] = (est.copy(), se.copy())
+                    e2e_digests[(threads, label)] = _output_digest(est, se)
+                    if threads == reference_thread:
+                        native_est_by_delay[k] = est
+                        native_se_by_delay[k] = se
+        for trial_index in range(repetitions):
+            total_seconds = sum(
+                row["seconds"]
+                for row in trials
+                if row["stage"] == STAGE_E2E
+                and row["engine"] == "rust_native_e2e"
+                and row["threads"] == threads
+                and row["delay"] != "pooled"
+                and row["trial"] == trial_index
+            )
+            _record(
+                trials,
+                stage=STAGE_E2E,
+                engine="rust_native_e2e",
+                delay="pooled",
+                threads=threads,
+                trial_index=trial_index,
+                measured_reps=total_reps,
+                seconds=total_seconds,
+            )
+        print(f"  rust_native_e2e threads={threads}: {repetitions} trials per delay recorded")
+
+    # Exact thread-count invariance check on first-pass native e2e arrays.
+    thread_invariant = True
+    native_output_sha256_by_delay: dict[str, str] = {}
+    for delay in delays:
+        label = _label(delay)
+        digests = {e2e_digests[(threads, label)] for threads in threads_list}
+        thread_invariant = thread_invariant and len(digests) == 1
+        ref_est, ref_se = e2e_first_pass[(reference_thread, label)]
+        for threads in threads_list:
+            est, se = e2e_first_pass[(threads, label)]
+            same = (
+                np.array_equal(est, ref_est)
+                and np.array_equal(se, ref_se)
+                and est.tobytes() == ref_est.tobytes()
+                and se.tobytes() == ref_se.tobytes()
+            )
+            thread_invariant = thread_invariant and bool(same)
+        native_output_sha256_by_delay[label] = e2e_digests[(reference_thread, label)]
+    if not thread_invariant:
+        raise RuntimeError("native e2e outputs differ across thread counts")
+
+    # --- 3) Diagnostic: NumPy draws alone + pre-drawn from_arrays kernel ---
+    estimator_only_thread_invariant = True
+    for k, delay in enumerate(delays):
+        label = _label(delay)
+        buffers = {
+            key: np.empty((replications, population), dtype=dtype)
+            for key, dtype in BUFFER_DTYPES.items()
+        }
+        started = time.perf_counter()
+        for rep in range(replications):
+            row = draw_replication_inputs(config, delay, base_seed + 10_000 * k + rep)
+            for key in ARRAY_KEYS:
+                buffers[key][rep] = row[key]
+        draw_seconds = time.perf_counter() - started
+        _record(
+            trials,
+            stage=STAGE_DIAGNOSTIC,
+            engine="numpy_draws",
+            delay=label,
+            threads=None,
+            trial_index=0,
+            measured_reps=replications,
+            seconds=draw_seconds,
+        )
+        diag_base = {
+            "z": buffers["z"],
+            "channel": buffers["channel"],
+            "selected": buffers["selected"],
+            "observed_time": buffers["observed_time"],
+            "observed_event": buffers["observed_event"],
+            "horizon": horizon,
+            "n_bins": n_bins,
+        }
+        diag_first_outputs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        for diag_threads in diagnostic_threads:
+            call_kwargs = {**diag_base, "threads": diag_threads}
+            native.run_replications(
+                **{**call_kwargs, "z": buffers["z"][:warmup_count],
+                   "channel": buffers["channel"][:warmup_count],
+                   "selected": buffers["selected"][:warmup_count],
+                   "observed_time": buffers["observed_time"][:warmup_count],
+                   "observed_event": buffers["observed_event"][:warmup_count]}
+            )
+            for trial_index in range(repetitions):
+                started = time.perf_counter()
+                est, se = native.run_replications(**call_kwargs)
+                elapsed = time.perf_counter() - started
+                _record(
+                    trials,
+                    stage=STAGE_DIAGNOSTIC,
+                    engine="rust_from_arrays",
+                    delay=label,
+                    threads=diag_threads,
+                    trial_index=trial_index,
+                    measured_reps=replications,
+                    seconds=elapsed,
+                )
+                if trial_index == 0:
+                    diag_first_outputs[diag_threads] = (
+                        np.asarray(est, dtype=np.float64),
+                        np.asarray(se, dtype=np.float64),
+                    )
+        ref_diag = diag_first_outputs[diagnostic_threads[0]]
+        for diag_threads in diagnostic_threads:
+            est, se = diag_first_outputs[diag_threads]
+            estimator_only_thread_invariant = estimator_only_thread_invariant and bool(
+                np.array_equal(est, ref_diag[0])
+                and np.array_equal(se, ref_diag[1])
+                and est.tobytes() == ref_diag[0].tobytes()
+                and se.tobytes() == ref_diag[1].tobytes()
+            )
+        del buffers, diag_first_outputs
+        print(f"  diagnostics delay={label}: numpy_draws={draw_seconds:.3f}s | from_arrays threads={diagnostic_threads}")
+    if not estimator_only_thread_invariant:
+        raise RuntimeError("from_arrays outputs differ across diagnostic thread counts")
+
+    for diag_threads in diagnostic_threads:
+        for trial_index in range(repetitions):
+            total_seconds = sum(
+                row["seconds"]
+                for row in trials
+                if row["stage"] == STAGE_DIAGNOSTIC
+                and row["engine"] == "rust_from_arrays"
+                and row["threads"] == diag_threads
+                and row["delay"] != "pooled"
+                and row["trial"] == trial_index
+            )
+            _record(
+                trials,
+                stage=STAGE_DIAGNOSTIC,
+                engine="rust_from_arrays",
+                delay="pooled",
+                threads=diag_threads,
+                trial_index=trial_index,
+                measured_reps=total_reps,
+                seconds=total_seconds,
+            )
+    draw_total = sum(
+        row["seconds"]
+        for row in trials
+        if row["stage"] == STAGE_DIAGNOSTIC
+        and row["engine"] == "numpy_draws"
+        and row["delay"] != "pooled"
+    )
+    _record(
+        trials,
+        stage=STAGE_DIAGNOSTIC,
+        engine="numpy_draws",
+        delay="pooled",
+        threads=None,
+        trial_index=0,
+        measured_reps=total_reps,
+        seconds=draw_total,
+    )
+
+    # --- 4) Pointwise parity on identical NumPy drawings ---
+    parity_threads = min(threads_list)
+    parity_rows, pooled_parity = run_parity_check(
+        config, native, parity_delays, parity_reps, parity_threads
+    )
+    max_parity_error = max(float(row["max_abs_error"]) for row in pooled_parity)
+    if max_parity_error >= PARITY_TOLERANCE:
+        raise RuntimeError(
+            f"pointwise parity failed: max error {max_parity_error:.3e} >= {PARITY_TOLERANCE}"
+        )
+
+    # --- 5) Statistical equivalence native Philox vs Python DGP ---
+    if any(arr is None for arr in py_est_by_delay + py_se_by_delay + native_est_by_delay + native_se_by_delay):
+        raise RuntimeError("missing per-replication outputs for equivalence table")
+    equivalence_rows = build_equivalence_rows(
+        [arr for arr in py_est_by_delay if arr is not None],
+        [arr for arr in py_se_by_delay if arr is not None],
+        [arr for arr in native_est_by_delay if arr is not None],
+        [arr for arr in native_se_by_delay if arr is not None],
+        delays,
+        theta,
+    )
+
+    # --- 6) Summaries ---
+    pooled_summary, by_delay_summary = _group_summary_rows(
+        trials, delays, threads_list, diagnostic_threads
+    )
+
+    # --- 7) Figures ---
+    meta = {
+        "population": population,
+        "replications": replications,
+        "delays": delays,
+        "python_repetitions": python_repetitions,
+        "rust_repetitions": repetitions,
+    }
+    speedup_fig = plot_end_to_end_speedup(pooled_summary, meta)
+    throughput_fig = plot_end_to_end_throughput(pooled_summary, meta)
+    equivalence_fig = plot_native_equivalence(equivalence_rows, meta)
+
+    # --- 8) Write outputs atomically ---
+    summary_fields = [
+        "stage",
+        "engine",
+        "threads",
+        "measured_reps_total",
+        "timed_trials",
+        "median_s",
+        "iqr_s",
+        "min_s",
+        "max_s",
+        "throughput_reps_per_s",
+        "speedup_vs_python_full",
+    ]
+    by_delay_fields = ["stage", "delay", *summary_fields[1:]]
+    trial_fields = ["stage", "engine", "delay", "threads", "trial", "measured_reps", "seconds"]
     parity_fields = ["delay", "method", "parameter", "n_replications", "max_abs_error"]
+    equivalence_fields = [
+        "delay",
+        "method",
+        "python_replications",
+        "native_replications",
+        "theta_true",
+        "python_bias",
+        "python_bias_mc_se",
+        "python_coverage",
+        "python_coverage_mc_se",
+        "native_bias",
+        "native_bias_mc_se",
+        "native_coverage",
+        "native_coverage_mc_se",
+        "bias_diff",
+        "bias_diff_se",
+        "bias_diff_z",
+        "coverage_diff",
+        "coverage_diff_se",
+        "coverage_diff_z",
+        "python_bias_z_vs_truth",
+        "native_bias_z_vs_truth",
+        "native_coverage_z_vs_0_95",
+    ]
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    summary_name = "native_benchmark_summary.csv"
-    raw_name = "native_benchmark_raw_timings.csv"
-    parity_name = "native_benchmark_parity.csv"
-    manifest_name = "manifest.json"
-    speedup_name = "rust_speedup.png"
-    parity_fig_name = "rust_parity_and_scaling.png"
+    names = {
+        "summary": "end_to_end_summary.csv",
+        "by_delay": "end_to_end_by_delay.csv",
+        "native_summary": "native_benchmark_summary.csv",
+        "trials": "native_benchmark_trials.csv",
+        "parity": "native_benchmark_parity.csv",
+        "equivalence": "native_statistical_equivalence.csv",
+        "manifest": "manifest.json",
+        "speedup_fig": "end_to_end_speedup.png",
+        "throughput_fig": "end_to_end_throughput.png",
+        "equivalence_fig": "native_equivalence.png",
+    }
+    summary_csv = csv_text(pooled_summary, summary_fields)
+    atomic_write_text(output_dir / names["summary"], summary_csv)
+    atomic_write_text(output_dir / names["native_summary"], summary_csv)
+    atomic_write_text(output_dir / names["by_delay"], csv_text(by_delay_summary, by_delay_fields))
+    atomic_write_text(output_dir / names["trials"], csv_text(trials, trial_fields))
+    atomic_write_text(
+        output_dir / names["parity"],
+        csv_text([*parity_rows, *pooled_parity], parity_fields),
+    )
+    atomic_write_text(
+        output_dir / names["equivalence"],
+        csv_text(equivalence_rows, equivalence_fields),
+    )
+    atomic_write_bytes(output_dir / names["speedup_fig"], speedup_fig)
+    atomic_write_bytes(output_dir / names["throughput_fig"], throughput_fig)
+    atomic_write_bytes(output_dir / names["equivalence_fig"], equivalence_fig)
 
-    atomic_write_text(output_dir / summary_name, csv_text(all_summary, summary_fields))
-    atomic_write_text(output_dir / raw_name, csv_text(all_raw, raw_fields))
-    atomic_write_text(output_dir / parity_name, csv_text(all_parity, parity_fields))
-    atomic_write_bytes(output_dir / speedup_name, plot_speedup(all_summary))
-    atomic_write_bytes(output_dir / parity_fig_name, plot_parity_scaling(all_summary, all_parity))
+    def max_abs_defined(rows: list[dict[str, Any]], field: str, methods: set[str] | None = None) -> float | None:
+        values = []
+        for row in rows:
+            if methods is not None and row["method"] not in methods:
+                continue
+            value = row.get(field)
+            if value is not None and np.isfinite(float(value)):
+                values.append(abs(float(value)))
+        return max(values) if values else None
 
-    max_parity = max(float(row["max_abs_error"]) for row in pooled_parity)
+    corrected = {"ipw", "dr", "calibrated"}
     manifest = {
-        "schema": "assay-native-benchmark-manifest/v1",
+        "schema": "assay-native-benchmark-manifest/v2",
         "timestamp_utc": started_utc,
         "finished_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "command": command_line(),
         "git_commit": git_commit(),
         "smoke": bool(args.smoke),
+        "scope": "matched_end_to_end_draw_plus_estimate",
         "host": {
             "cpu_model": cpu_model(),
             "physical_cores": physical_cores(),
             "logical_cores": os.cpu_count(),
+            "ram_gb": ram_gb(),
             "os": platform.platform(),
             "system": platform.system(),
             "machine": platform.machine(),
@@ -903,51 +1533,95 @@ def main(argv: list[str] | None = None) -> int:
         "runtime": {
             "python": sys.version.split()[0],
             "numpy": np.__version__,
+            "pandas": _safe_version("pandas"),
             "matplotlib": matplotlib.__version__,
             "assay_delayed_rust": native.__version__,
             "rustc": rustc_version(),
         },
-        "seed": int(config["seed"]),
+        "seed": base_seed,
+        "theta_true": theta,
+        "theta_true_by_delay": {_label(delay): theta for delay in delays},
         "workload": {
             "delay_values": [float(d) for d in delays],
-            "replications": replications,
-            "population": int(config["population"]),
-            "horizon": float(config["horizon"]),
-            "n_bins": int(config["n_bins"]),
+            "replications_per_delay": replications,
+            "measured_reps_total_per_trial": total_reps,
+            "population": population,
+            "horizon": horizon,
+            "n_bins": n_bins,
             "threads": threads_list,
-            "timed_repetitions": repetitions,
+            "rust_timed_repetitions": repetitions,
+            "python_timed_repetitions": python_repetitions,
+            "diagnostic_threads": diagnostic_threads,
+            "diagnostic_timed_repetitions": repetitions,
             "warmup_reps": warmup_reps,
-            "python_estimator_reps": python_reps,
-            "python_full_reps": python_full_reps,
-            "seed_rule": "seed + 10000 * delay_index + rep",
+            "parity_replications_per_delay": parity_reps,
+            "parity_delay_values": parity_delays,
+            "python_seed_rule": "seed + 10000 * delay_index + rep",
+            "timed_python_functions": "draw_replication_inputs + estimate_from_inputs",
+            "shared_analytic_truth": "true_theta(config) computed once before timing",
+            "matched_scope_exact_equal_to_simulate_replication": matched_scope_exact,
+            "native_rng": "Philox4x32-10 counter-based",
+            "native_stream_key": "SplitMix64(seed xor delay_bits * 0x9E3779B97F4A7C15) -> two 32-bit key words",
+            "native_counter": "[rep_lo, rep_hi, block, 0]",
+            "rust_timed_call": "assay_delayed_rust.run_native_e2e (single delay level per call)",
+            "diagnostic_note": "estimator_only_on_numpy_draws rows are excluded from headline end-to-end speedups",
         },
         "config_snapshot": {
-            key: config[key] for key in ("population", "horizon", "n_bins", "channels", "risk_slope", "seed")
+            key: config[key]
+            for key in ("population", "horizon", "n_bins", "channels", "risk_slope", "seed", "delay_values")
+            if key in config
         },
         "parity_tolerance": PARITY_TOLERANCE,
-        "max_abs_parity_error": max_parity,
-        "thread_invariant": True,
-        "rust_output_sha256_by_delay": output_hashes,
+        "max_abs_parity_error": max_parity_error,
+        "thread_invariant": bool(thread_invariant),
+        "estimator_only_thread_invariant": bool(estimator_only_thread_invariant),
+        "native_e2e_output_sha256_by_delay": native_output_sha256_by_delay,
+        "equivalence_summary": {
+            "corrected_methods_max_abs_bias_diff_z": max_abs_defined(equivalence_rows, "bias_diff_z", corrected),
+            "corrected_methods_max_abs_coverage_diff_z": max_abs_defined(equivalence_rows, "coverage_diff_z", corrected),
+            "all_methods_max_abs_bias_diff_z": max_abs_defined(equivalence_rows, "bias_diff_z"),
+        },
         "code_pin": code_pin(config_path),
-        "outputs": sorted([summary_name, raw_name, parity_name, manifest_name, speedup_name, parity_fig_name]),
+        "outputs": sorted(names.values()),
     }
-    atomic_write_text(output_dir / manifest_name, json.dumps(manifest, indent=2) + "\n")
+    manifest_text = json.dumps(manifest, indent=2, allow_nan=False)
+    if re.search(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]", manifest_text):
+        raise RuntimeError("manifest unexpectedly contains a local drive path")
+    home_pattern = r"(?<![A-Za-z0-9:/])(?:/" + "Users/|/" + "home/)[A-Za-z0-9._-]+"
+    if re.search(home_pattern, manifest_text):
+        raise RuntimeError("manifest unexpectedly contains a local home path")
+    atomic_write_text(output_dir / names["manifest"], manifest_text + "\n")
 
-    pooled_rust = {row["threads"]: row for row in pooled_summary if row["engine"] == "rust"}
-    py_thr = _pooled(all_summary, "python_estimator")["throughput_reps_per_s"]
-    full_thr = _pooled(all_summary, "python_full_simulate")["throughput_reps_per_s"]
-    print(f"Pooled: python_estimator={py_thr:.2f} reps/s | python_full_simulate={full_thr:.2f} reps/s | "
-          f"max parity error={max_parity:.3e}")
-    for threads in threads_list:
-        row = pooled_rust[threads]
-        print(
-            f"  threads={threads:>2}: median={row['median_s']:.4f}s iqr={row['iqr_s']:.4f}s "
-            f"throughput={row['throughput_reps_per_s']:.1f} reps/s "
-            f"speedup_vs_py_estimator={row['speedup_vs_python_estimator']:.1f}x "
-            f"speedup_vs_full_python={row['speedup_vs_full_python']:.1f}x"
-        )
-    print(f"Wrote benchmark outputs to: {output_dir}")
+    # --- 9) Console report ---
+    py_full = _pooled_row(pooled_summary, STAGE_E2E, "python_full")
+    print(
+        f"Python full end-to-end: median={py_full['median_s']:.4f}s "
+        f"throughput={py_full['throughput_reps_per_s']:.2f} reps/s over {total_reps} reps/trial"
+    )
+    for row in pooled_summary:
+        if row["stage"] == STAGE_E2E and row["engine"] == "rust_native_e2e":
+            print(
+                f"  rust_native_e2e threads={row['threads']}: median={row['median_s']:.4f}s "
+                f"throughput={row['throughput_reps_per_s']:.1f} reps/s "
+                f"speedup={row['speedup_vs_python_full']:.2f}x"
+            )
+    print(
+        f"  diagnostics: numpy_draws={_pooled_row(pooled_summary, STAGE_DIAGNOSTIC, 'numpy_draws')['throughput_reps_per_s']:.1f} reps/s"
+    )
+    for t in diagnostic_threads:
+        row = _pooled_row(pooled_summary, STAGE_DIAGNOSTIC, "rust_from_arrays", t)
+        print(f"  diagnostic from_arrays threads={t}: throughput={row['throughput_reps_per_s']:.1f} reps/s")
+    print(f"  pointwise parity max abs error: {max_parity_error:.3e}; thread invariant: {thread_invariant}")
+    print(f"Wrote matched-scope benchmark outputs to: {_sanitize_arg(str(output_dir))}")
     return 0
+
+
+def _safe_version(package: str) -> str:
+    try:
+        module = __import__(package)
+    except ImportError:
+        return "unavailable"
+    return str(getattr(module, "__version__", "unavailable"))
 
 
 if __name__ == "__main__":

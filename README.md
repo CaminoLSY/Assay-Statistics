@@ -46,27 +46,18 @@ All tables (16 dropout levels, budget and ICC sweeps): [RESULTS.md](RESULTS.md).
 
 ## Native Rust Engine
 
-![Rust Monte Carlo estimator engine](assets/rust-mc-architecture.svg)
+![Rust Monte Carlo engine architecture](assets/rust-mc-architecture.svg)
 
-`native/delayed_feedback_rust` is an optional PyO3 + Rayon extension (`assay_delayed_rust`) that evaluates the four delayed-feedback estimators from the same NumPy-seeded draws. Outputs agree pointwise with the Python reference (`max |Rust - Python| < 1e-12`) and are bit-exact identical across thread counts because each replication is computed independently and collected by index; canonical JSON summaries are hashed into a SHA-256 run receipt. Build, test, and benchmark commands are in [native/delayed_feedback_rust/README.md](native/delayed_feedback_rust/README.md).
+`native/delayed_feedback_rust` is an optional PyO3 + Rayon extension (`assay_delayed_rust`) with two verified paths sharing one pure safe-Rust estimator kernel (`naive`, `ipw`, `dr`, `calibrated` plus standard errors):
 
-Pooled full run on AMD Ryzen 9 5950X (16 cores / 32 threads; delays `[0.0, 0.15, 0.3, 0.45, 0.6, 0.75]`, `R = 20,000` per delay = `120,000` replications, `n = 1,500`, 5 timed repetitions). Pointwise max error vs. the Python reference over the parity-check subset (`500` replications per delay, `3,000` total) was **`1.89e-15`** (`naive` and `calibrated KM` exact `0`); results and SHA-256 digests are bit-identical across all thread counts.
+- **Pre-drawn NumPy inputs** (`run_replications`): consumes the same NumPy-seeded per-replication arrays as the Python reference and matches it pointwise (`max |Rust - Python| < 1e-12` on estimates and SEs).
+- **Native Philox4x32-10 draws** (`run_native_e2e`): fused draw + estimator in Rayon using counter-based streams (one counter range per replication, keyed from the seed and delay value) and reusable per-worker scratch buffers, with no per-replication heap allocations. Native draws use a different RNG than NumPy, so this path is verified by statistical equivalence to the same DGP and analytic `true_theta` within Monte Carlo uncertainty, plus exact thread-count invariance of both arrays and canonical-JSON SHA-256 receipts.
 
-| Engine | Threads | Measured reps | Wall time (s), median [IQR] | Throughput (reps/s) | vs. Python estimators | vs. full Python `simulate_replication` |
-|---|---:|---:|---:|---:|---:|---:|
-| Python estimators only (on shared draws) | 1 (Python) | 3,000 | 19.182 (1 run) | 156.4 | 1.00× | 2.59× |
-| Full Python `simulate_replication` | 1 (Python) | 600 | 9.952 (1 run) | 60.3 | — | 1.00× |
-| NumPy draws (common input stage) | — | 120,000 | 29.840 (1 run) | 4,021.4 | — | — |
-| Rust estimators (Rayon) | 1 | 120,000 | 50.541 [0.313] | 2,374.3 | **15.18×** | **39.38×** |
-| Rust estimators (Rayon) | 4 | 120,000 | 12.936 [0.315] | 9,276.1 | **59.31×** | **153.86×** |
-| Rust estimators (Rayon) | 16 | 120,000 | 4.823 [0.025] | 24,882.2 | **159.10×** | **412.70×** |
+Both paths collect per-replication results by index in an explicit Rayon pool, so outputs are bit-exact identical for every thread count and independent of scheduling. The benchmark measures **matched-scope end-to-end (draw + estimate)** wall time on the exact same full `R` replications per delay level and trial for every engine (no subsets or extrapolation); pre-drawn `from_arrays` timings are reported only as a clearly separated diagnostic. Build, test, and benchmark commands are in [native/delayed_feedback_rust/README.md](native/delayed_feedback_rust/README.md).
 
-*Python timings use 500 estimator-only reps and 100 full-simulation reps per delay level (measured once on the quiet machine); Rust rows are medians of 5 runs on all 120,000 replications. Draw generation in NumPy (`4,021 reps/s`) is shared by Rust and not accelerated — full end-to-end Python-vs-Rust time is `draw + estimator`.*
+<!-- BENCHMARK_RESULTS -->
 
-![Rust estimator throughput and speedup](benchmarks/results/rust_speedup.png)
-![Pointwise parity and parallel scaling](benchmarks/results/rust_parity_and_scaling.png)
-
-Raw tables and manifest (`code_pin`, hardware, config): `benchmarks/results/` (`native_benchmark_summary.csv`, `native_benchmark_raw_timings.csv`, `native_benchmark_parity.csv`, `manifest.json`). Reproduce: [REPRODUCIBILITY.md](REPRODUCIBILITY.md).
+Raw tables and manifest (`code_pin`, hardware, config): `benchmarks/results/` (`end_to_end_summary.csv`, `end_to_end_by_delay.csv`, `native_benchmark_summary.csv`, `native_benchmark_trials.csv`, `native_benchmark_parity.csv`, `native_statistical_equivalence.csv`, `manifest.json`) with figures `end_to_end_speedup.png`, `end_to_end_throughput.png`, and `native_equivalence.png`. Reproduce: [REPRODUCIBILITY.md](REPRODUCIBILITY.md).
 
 ## Data
 
@@ -86,4 +77,4 @@ MIT License ([LICENSE](LICENSE)).
 
 ## 中文
 
-选择性评测与预算审计仿真：流失延迟 0 → 0.75 时 naive 偏差 -0.050 → -0.228（覆盖率跌至 0.00），IPW / DR / KM 最大绝对偏差 0.006、覆盖率 0.92–1.00；预算审计中 pilot Neyman 区间覆盖 0.857（名义 0.95）。全表见 [RESULTS.md](RESULTS.md)。另含可选 Rust 原生估计引擎（PyO3 + Rayon）：与 Python 参考逐点误差 < 1e-12、不同线程数结果逐位一致，并生成 SHA-256 运行摘要，Ryzen 9 5950X 全量实测：12 万次仿真计时，其中 3,000 次逐点对拍最大误差 1.89e-15；单线程 Rust 估计核快 15.2×（全流程口径 39.4×），16 线程估计核快 159.1×（全流程口径 412.7×，不含共享的 NumPy 抽样阶段），1–16 线程输出逐比特一致。详见 [native/delayed_feedback_rust/README.md](native/delayed_feedback_rust/README.md)。
+选择性评测与预算审计仿真：流失延迟 0 → 0.75 时 naive 偏差 -0.050 → -0.228（覆盖率跌至 0.00），IPW / DR / KM 最大绝对偏差 0.006、覆盖率 0.92–1.00；预算审计中 pilot Neyman 区间覆盖 0.857（名义 0.95）。全表见 [RESULTS.md](RESULTS.md)。另含可选 Rust 原生引擎（PyO3 + Rayon），两条路径共用同一纯安全 Rust 估计核：共享 NumPy 抽样的 `run_replications` 与 Python 参考逐点误差 < 1e-12；原生 Philox4x32-10 计数流融合抽样与估计的 `run_native_e2e` 为每次重复分配独立计数流并复用线程内 scratch 缓冲（无逐重复堆分配），以同一 DGP 与解析 `true_theta` 的统计等价性及不同线程数结果与 SHA-256 摘要逐位一致验证。基准在相同全量 `R` 次重复上对比两种引擎的端到端（抽样 + 估计）耗时，不做子集外推；预抽样数组的仅估计耗时作为独立诊断单列。详见 [native/delayed_feedback_rust/README.md](native/delayed_feedback_rust/README.md)。

@@ -87,22 +87,20 @@ MSE differences across policies are within replication noise. Pilot Neyman gives
 
 Raw files: `selective_evaluation/budgeted_audit_allocation/results/main_summary.csv`, `main_replications.csv`, `budget_curve.csv`, `icc_sweep.csv`, `summary.json`, `manifest.json`.
 
-## 3. Native Rust parallel estimator benchmark
+## 3. Native Rust matched-scope end-to-end benchmark
 
-Protocol: identical NumPy-seeded draws per replication (`seed + 10000 * delay_index + rep`) passed to the Rust PyO3 + Rayon estimator kernel (`native/delayed_feedback_rust`). Pooled delays `[0.0, 0.15, 0.3, 0.45, 0.6, 0.75]`, `R = 20,000` per delay (`120,000` replications total), `n = 1,500`. Hardware: AMD Ryzen 9 5950X (16 cores / 32 threads).
+Protocol: both engines process the exact same full workload per trial with no subsets and no extrapolation. Defaults: delay levels `[0.0, 0.25, 0.5, 0.75]`, `R = 2,000` replications per level (`8,000` replications measured per engine per trial), `n = 1,500`, horizon `1.0`, `n_bins = 5`, seed `0`.
 
-| Engine | Threads | Measured reps | Wall time (s), median [IQR] | Throughput (reps/s) | vs. Python estimators | vs. full Python |
-|---|---:|---:|---:|---:|---:|---:|
-| Python estimators only | 1 | 3,000 | 19.182 (1 run) | 156.4 | 1.00× | 2.59× |
-| Full Python `simulate_replication` | 1 | 600 | 9.952 (1 run) | 60.3 | — | 1.00× |
-| NumPy draws (common stage) | — | 120,000 | 29.840 (1 run) | 4,021.4 | — | — |
-| Rust (Rayon) | 1 | 120,000 | 50.541 [0.313] | 2,374.3 | 15.18× | 39.38× |
-| Rust (Rayon) | 2 | 120,000 | 27.342 [1.585] | 4,388.9 | 28.06× | 72.79× |
-| Rust (Rayon) | 4 | 120,000 | 12.936 [0.315] | 9,276.1 | 59.31× | 153.86× |
-| Rust (Rayon) | 8 | 120,000 | 7.562 [0.046] | 15,869.8 | 101.47× | 263.22× |
-| Rust (Rayon) | 16 | 120,000 | 4.823 [0.025] | 24,882.2 | 159.10× | 412.70× |
+- **Python full end-to-end**: `draw_replication_inputs` followed by `estimate_from_inputs` (all four estimators and their SEs) for every replication of every delay level. Rep `rep` at benchmark delay index `k` uses seed `seed + 10000 * k + rep`; the shared analytic truth `true_theta(config)` is computed once before timing (the study's `simulate_replication` recomputes that same constant per call, so it is excluded from both engines' timed region). Three timed repetitions per level; the median across the per-trial totals is reported and every trial time is recorded.
+- **Rust native end-to-end**: `run_native_e2e` fuses a pure-Rust port of the same DGP, driven by counter-based Philox4x32-10 streams (one independent counter range per replication, keyed from seed and delay value), with all four Rust estimators and SEs in Rayon using reusable per-worker scratch buffers (no per-replication heap allocations). Measured on the same full `R` replications per level at threads `1, 2, 4, 8, 16` with 5 timed repetitions per level and thread count. Indexed collection preserves replication order, so arrays and canonical-JSON SHA-256 receipts are bit-identical across thread counts.
+- **Speedup definition**: `python_full_median_s / engine_median_s`, evaluated on the pooled total of all delay levels (matched per-level tables are also written). Throughput is `measured_reps_total / median_s`.
+- **Diagnostics (never used in headline speedups)**: `stage = estimator_only_on_numpy_draws` rows time NumPy draws alone and the pre-drawn `from_arrays` Rust estimator kernel (`run_replications`) at threads 1 and 16. These are reported separately in `end_to_end_summary.csv` and `end_to_end_by_delay.csv`.
+- **Verification tier 1**: pointwise parity of the pre-drawn `from_arrays` path against Python `estimate_from_inputs` on identical NumPy draws, 500 replications × 6 delay levels (`0.0, 0.15, 0.3, 0.45, 0.6, 0.75`), tolerance `< 1e-12`.
+- **Verification tier 2**: statistical equivalence of native Philox e2e against the Python DGP and analytic `true_theta` (bias with Monte Carlo SE, empirical coverage, mean-difference z-scores computed from the recorded trial-0 estimates of both engines), plus exact thread-count equality of arrays, summaries, and SHA-256 receipts.
 
-Pointwise parity on identical draws (`500` replications per delay, `3,000` total): `naive` and `calibrated` exact `0` difference; `ipw` max `1.22e-15` estimate (`7.01e-16` SE); `dr` max `1.89e-15` estimate (`2.08e-16` SE). Thread counts `1, 2, 4, 8, 16` produce bit-identical estimates and identical summary SHA-256 digests. Raw files: `benchmarks/results/native_benchmark_summary.csv`, `benchmarks/results/native_benchmark_raw_timings.csv`, `benchmarks/results/native_benchmark_parity.csv`, `benchmarks/results/manifest.json` (with `code_pin`); figures `benchmarks/results/rust_speedup.png`, `benchmarks/results/rust_parity_and_scaling.png`.
+Benchmark outputs written by [`benchmarks/run_native_benchmark.py`](benchmarks/run_native_benchmark.py) (atomic writes): `benchmarks/results/end_to_end_summary.csv`, `benchmarks/results/end_to_end_by_delay.csv`, `benchmarks/results/native_benchmark_summary.csv` (same matched-scope summary), `benchmarks/results/native_benchmark_trials.csv` (every timed trial), `benchmarks/results/native_benchmark_parity.csv`, `benchmarks/results/native_statistical_equivalence.csv`, `benchmarks/results/manifest.json` (hardware, runtimes, seeds, `theta_true`, `code_pin`, thread-invariance digests), and figures `benchmarks/results/end_to_end_speedup.png`, `benchmarks/results/end_to_end_throughput.png`, `benchmarks/results/native_equivalence.png`.
+
+An earlier estimator-only comparison omitted NumPy draw time on the Rust side and was superseded by this matched-scope end-to-end protocol. Full measured tables and figures are inserted at the benchmark-results marker in the root README and native engine README after a full benchmark run.
 
 ## Notes
 

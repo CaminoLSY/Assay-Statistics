@@ -189,7 +189,8 @@ def test_engine_info_metadata():
     assert info["version"] == assay_delayed_rust.__version__
     assert info["methods"] == list(METHODS)
     assert 1 <= info["available_parallelism"]
-    assert info["max_threads"] == 64
+    assert info["max_threads"] == 256
+    assert info["rng"] == "philox4x32-10"
 
 
 def test_invalid_inputs_raise_value_error():
@@ -232,7 +233,7 @@ def test_invalid_inputs_raise_value_error():
         call(overrides={key: value[:, :0].copy() for key, value in base.items() if key in arrays})
 
     # Invalid scalar parameters.
-    for bad_threads in (0, -1, 65, 1000):
+    for bad_threads in (0, -1, 257, 1000):
         with pytest.raises(ValueError):
             call(threads=bad_threads)
     for bad_bins in (0, -3):
@@ -255,3 +256,251 @@ def test_pack_replication_rows_rejects_bad_rows():
     incomplete = {key: value for key, value in row.items() if key != "selected"}
     with pytest.raises(ValueError):
         nb.pack_replication_rows([incomplete])
+
+
+def _native_e2e_kwargs(config, **overrides):
+    channels = config["channels"]
+    kwargs = {
+        "seed": 0,
+        "population": int(config["population"]),
+        "n_replications": 2,
+        "delays": [0.0, 0.5],
+        "horizon": float(config["horizon"]),
+        "n_bins": int(config["n_bins"]),
+        "share0": float(channels[0]["share"]),
+        "share1": float(channels[1]["share"]),
+        "base_rate0": float(channels[0]["base_rate"]),
+        "base_rate1": float(channels[1]["base_rate"]),
+        "select_intercept0": float(channels[0]["select_intercept"]),
+        "select_intercept1": float(channels[1]["select_intercept"]),
+        "select_slope0": float(channels[0]["select_slope"]),
+        "select_slope1": float(channels[1]["select_slope"]),
+        "risk_slope": float(config["risk_slope"]),
+        "threads": 1,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _coverage(estimates, ses, theta):
+    return np.mean(np.abs(estimates - theta) <= 1.96 * np.maximum(ses, 1e-9), axis=0)
+
+
+def test_native_philox_statistical_equivalence_to_python_dgp():
+    """Tier 2: native Philox draws match the same DGP and Python estimator means."""
+    config = _small_config(population=200, n_bins=4)
+    delays = (0.0, 0.5)
+    n_native = 10_000
+    n_python = 2_000
+    theta = true_theta(config)
+
+    native = nb.run_native_e2e(
+        config, delays, replications=n_native, seed=2026, threads=4
+    )
+    native_est = native["estimates"]
+    native_se = native["standard_errors"]
+    assert native_est.shape == (2, n_native, len(METHODS))
+    assert np.all(np.isfinite(native_est)) and np.all(np.isfinite(native_se))
+    assert np.all(native_est >= 0.0)
+    for j in (0, 3):  # naive fraction and calibrated KM are bounded probabilities
+        assert np.all(native_est[:, :, j] <= 1.0)
+    assert np.all(native_se > 0.0)
+
+    cov_diff_band = 5.0 * np.sqrt(0.95 * 0.05 / n_native + 0.95 * 0.05 / n_python)
+    naive_bias_native = []
+    naive_bias_python = []
+    naive_cov_native = []
+    naive_cov_python = []
+
+    for k, delay in enumerate(delays):
+        rows = nb.draw_delay_rows(config, delay, k, replications=n_python, seed=777)
+        py_est, py_se = nb.reference_batch(rows, config)
+        rs_est = native_est[k]
+        rs_se = native_se[k]
+        cov_rs = _coverage(rs_est, rs_se, theta)
+        cov_py = _coverage(py_est, py_se, theta)
+
+        for j in (1, 2, 3):  # ipw, dr, calibrated
+            mean_rs = float(rs_est[:, j].mean())
+            mean_py = float(py_est[:, j].mean())
+            var_rs = float(rs_est[:, j].var(ddof=1))
+            var_py = float(py_est[:, j].var(ddof=1))
+            se_diff = float(np.sqrt(var_rs / n_native + var_py / n_python))
+            assert abs(mean_rs - mean_py) <= 4.0 * se_diff, (
+                f"delay={delay} method={METHODS[j]} mean_rs={mean_rs} mean_py={mean_py}"
+            )
+            if j in (1, 2):
+                # IPW and DR are unbiased for the analytic truth in this design.
+                se_rs = float(np.sqrt(var_rs / n_native))
+                se_py = float(np.sqrt(var_py / n_python))
+                assert abs(mean_rs - theta) <= 4.0 * se_rs, (
+                    f"delay={delay} method={METHODS[j]} mean_rs={mean_rs} theta={theta}"
+                )
+                assert abs(mean_py - theta) <= 4.0 * se_py
+            else:
+                # Calibrated KM carries the study's small binning bias (~-0.005);
+                # assert both engines agree and stay close to the analytic truth.
+                assert abs(mean_rs - theta) <= 0.015
+            # Both engines' empirical coverage agrees within 5 MC SE of the difference.
+            assert abs(float(cov_rs[j]) - float(cov_py[j])) <= cov_diff_band, (
+                f"delay={delay} method={METHODS[j]} cov_rs={cov_rs[j]} cov_py={cov_py[j]}"
+            )
+            assert 0.90 <= float(cov_rs[j]) <= 1.0
+            assert 0.90 <= float(cov_py[j]) <= 1.0
+
+        naive_bias_native.append(float((rs_est[:, 0] - theta).mean()))
+        naive_bias_python.append(float((py_est[:, 0] - theta).mean()))
+        naive_cov_native.append(float(cov_rs[0]))
+        naive_cov_python.append(float(cov_py[0]))
+
+    # Naive truncation degrades with dropout in both engines.
+    assert naive_bias_native[1] < naive_bias_native[0] - 0.05
+    assert naive_bias_python[1] < naive_bias_python[0] - 0.05
+    assert naive_cov_native[1] < naive_cov_native[0] - 0.3
+    assert naive_cov_python[1] < naive_cov_python[0] - 0.3
+
+
+def test_native_e2e_thread_count_equality_and_receipt():
+    config = _small_config(population=200, n_bins=4)
+    delays = [0.0, 0.25, 0.5]
+    theta = true_theta(config)
+    reference = None
+    for threads in (1, 3, 7):
+        result = nb.run_native_monte_carlo_e2e(
+            config, delay_values=delays, replications=12, seed=31, threads=threads
+        )
+        assert result["delays"] == delays
+        assert result["estimates"].shape == (3, 12, len(METHODS))
+        assert result["ses"].shape == (3, 12, len(METHODS))
+        payload = {
+            "schema": nb.SUMMARY_SCHEMA,
+            "theta_true": result["theta_true"],
+            "delays": result["summaries"],
+        }
+        canonical = nb.canonical_json(payload)
+        assert canonical == result["receipt_json"]
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        assert digest == result["receipt_sha256"]
+        assert digest == assay_delayed_rust.sha256_hex(canonical)
+        for k, delay in enumerate(delays):
+            py_summary = nb.build_run_summary(
+                result["estimates"][k],
+                result["ses"][k],
+                theta,
+                delay,
+                horizon=config["horizon"],
+                n_bins=config["n_bins"],
+            )
+            assert py_summary["methods"].keys() == result["summaries"][k]["methods"].keys()
+            for method in METHODS:
+                for key in ("bias", "rmse", "mean_estimate", "mean_se", "coverage"):
+                    assert abs(
+                        py_summary["methods"][method][key]
+                        - result["summaries"][k]["methods"][method][key]
+                    ) < 1e-12
+        if reference is None:
+            reference = result
+            continue
+        assert np.array_equal(result["estimates"], reference["estimates"])
+        assert np.array_equal(result["ses"], reference["ses"])
+        assert result["summaries"] == reference["summaries"]
+        assert result["receipt_json"] == reference["receipt_json"]
+        assert result["receipt_sha256"] == reference["receipt_sha256"]
+
+
+def test_native_e2e_validation_rejects_invalid_parameters():
+    config = _small_config(population=64)
+    # Wrapper-level validation raises ValueError before calling the extension.
+    for overrides in (
+        {"population": 9},
+        {"population": 2.5},
+        {"horizon": 0.0},
+        {"horizon": -1.0},
+        {"horizon": float("nan")},
+        {"horizon": float("inf")},
+        {"n_bins": 0},
+        {"risk_slope": float("nan")},
+        {"channels": config["channels"][:1]},
+        {"channels": [{**config["channels"][0], "share": -0.1}, config["channels"][1]]},
+        {"channels": [{**config["channels"][0], "base_rate": 0.0}, config["channels"][1]]},
+    ):
+        bad = dict(config)
+        bad.update(overrides)
+        with pytest.raises(ValueError):
+            nb.run_native_e2e(bad, [0.0], replications=1, seed=0, threads=1)
+    for delays in ([], [-0.1], [1.0], [float("nan")], [True]):
+        with pytest.raises(ValueError):
+            nb.run_native_e2e(config, delays, replications=1, seed=0, threads=1)
+    for replications in (0, -1, 1.5, True):
+        with pytest.raises(ValueError):
+            nb.run_native_e2e(config, [0.0], replications=replications, seed=0, threads=1)
+    for seed in (-1, 2**64, 1.5, True):
+        with pytest.raises(ValueError):
+            nb.run_native_e2e(config, [0.0], replications=1, seed=seed, threads=1)
+    for threads in (0, -1, 257, 1000, True, 1.5):
+        with pytest.raises(ValueError):
+            nb.run_native_e2e(config, [0.0], replications=1, seed=0, threads=threads)
+
+    # Direct binding validation (explicit scalar arguments).
+    base = _native_e2e_kwargs(config)
+    ok = assay_delayed_rust.run_native_e2e(**base)
+    assert ok["estimates"].shape == (2, 2, len(METHODS))
+    assert ok["standard_errors"].shape == (2, 2, len(METHODS))
+    assert ok["methods"] == list(METHODS)
+    for overrides in (
+        {"population": 9},
+        {"population": 0},
+        {"n_replications": 0},
+        {"horizon": 0.0},
+        {"horizon": float("nan")},
+        {"n_bins": 0},
+        {"delays": []},
+        {"delays": [-0.01]},
+        {"delays": [1.0]},
+        {"delays": [float("nan")]},
+        {"threads": 0},
+        {"threads": 257},
+        {"threads": -1},
+        {"share0": -1.0},
+        {"share0": 0.0, "share1": 0.0},
+        {"base_rate0": 0.0},
+        {"risk_slope": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            assay_delayed_rust.run_native_e2e(**_native_e2e_kwargs(config, **overrides))
+
+    # Summary helper validates shapes and scalars.
+    est = ok["estimates"]
+    ses = ok["standard_errors"]
+    summary = assay_delayed_rust.summarize_native_e2e(
+        est, ses, [0.0, 0.5], 0.6, 1.0, 4
+    )
+    assert summary["receipt_sha256"] == hashlib.sha256(
+        summary["receipt_json"].encode("utf-8")
+    ).hexdigest()
+    assert isinstance(summary["delays"], list) and len(summary["delays"]) == 2
+    assert abs(summary["delays"][0]["methods"]["ipw"]["mean_estimate"] - float(est[0, :, 1].mean())) < 1e-12
+    with pytest.raises(ValueError):
+        assay_delayed_rust.summarize_native_e2e(est[:, :, :3], ses[:, :, :3], [0.0, 0.5], 0.6, 1.0, 4)
+    with pytest.raises(ValueError):
+        assay_delayed_rust.summarize_native_e2e(est, ses, [0.0], 0.6, 1.0, 4)
+    with pytest.raises(ValueError):
+        assay_delayed_rust.summarize_native_e2e(est, ses, [0.0, 0.5], float("nan"), 1.0, 4)
+    with pytest.raises(ValueError):
+        assay_delayed_rust.summarize_native_e2e(est, ses, [0.0, 0.5], 0.6, 0.0, 4)
+    with pytest.raises(ValueError):
+        assay_delayed_rust.summarize_native_e2e(est, ses, [0.0, 0.5], 0.6, 1.0, 0)
+
+
+def test_native_e2e_is_deterministic_and_seed_sensitive():
+    config = _small_config(population=128, n_bins=3)
+    first = nb.run_native_e2e(config, [0.0, 0.5], replications=4, seed=19, threads=2)
+    second = nb.run_native_e2e(config, [0.0, 0.5], replications=4, seed=19, threads=2)
+    other = nb.run_native_e2e(config, [0.0, 0.5], replications=4, seed=20, threads=2)
+    assert np.array_equal(first["estimates"], second["estimates"])
+    assert np.array_equal(first["standard_errors"], second["standard_errors"])
+    assert not np.array_equal(first["estimates"], other["estimates"])
+    # Each delay level's native stream does not depend on sibling delay levels.
+    only_half = nb.run_native_e2e(config, [0.5], replications=4, seed=19, threads=2)
+    assert np.array_equal(only_half["standard_errors"][0], first["standard_errors"][1])
+    assert np.array_equal(only_half["estimates"][0], first["estimates"][1])

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Local developer checks mirroring CI: rustfmt, clippy, cargo test, ruff, and per-project pytest."""
 from __future__ import annotations
 
