@@ -1,0 +1,100 @@
+{
+  "schema": "assay-native-benchmark-manifest/v1",
+  "timestamp_utc": "2026-12-29T08:50:34Z",
+  "finished_utc": "2026-12-29T09:00:11Z",
+  "command": "python benchmarks/run_native_benchmark.py --config selective_evaluation/delayed_feedback_calibration/configs/full.yaml --output benchmarks/results",
+  "git_commit": "963295cbb04161a2fe1a23ac81c17de58230d00e122749da8f457933c99be874",
+  "smoke": false,
+  "host": {
+    "cpu_model": "AMD Ryzen 9 5950X 16-Core Processor",
+    "physical_cores": 16,
+    "logical_cores": 32,
+    "os": "Windows-11-10.0.26300-SP0",
+    "system": "Windows",
+    "machine": "AMD64"
+  },
+  "runtime": {
+    "python": "3.14.6",
+    "numpy": "2.6.0",
+    "matplotlib": "3.11.2",
+    "assay_delayed_rust": "0.1.0",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)"
+  },
+  "seed": 0,
+  "workload": {
+    "delay_values": [
+      0.0,
+      0.15,
+      0.3,
+      0.45,
+      0.6,
+      0.75
+    ],
+    "replications": 20000,
+    "population": 1500,
+    "horizon": 1.0,
+    "n_bins": 5,
+    "threads": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "timed_repetitions": 5,
+    "warmup_reps": 64,
+    "python_estimator_reps": 500,
+    "python_full_reps": 100,
+    "seed_rule": "seed + 10000 * delay_index + rep"
+  },
+  "config_snapshot": {
+    "population": 1500,
+    "horizon": 1.0,
+    "n_bins": 5,
+    "channels": [
+      {
+        "share": 0.45,
+        "base_rate": 0.7,
+        "select_intercept": 1.5,
+        "select_slope": 0.6
+      },
+      {
+        "share": 0.55,
+        "base_rate": 1.5,
+        "select_intercept": -0.4,
+        "select_slope": -0.6
+      }
+    ],
+    "risk_slope": 0.5,
+    "seed": 0
+  },
+  "parity_tolerance": 1e-12,
+  "max_abs_parity_error": 1.887379141862766e-15,
+  "thread_invariant": true,
+  "rust_output_sha256_by_delay": {
+    "0": "63972959e184c1848dfeb917affecd871e6ff30d045875896890fba731781017",
+    "0.15": "8cb3d3ea7347040ef023263e7c8c48d104a82c7abb0e9b138e36d5bf4617dd32",
+    "0.3": "1b13107bb3db80a4518080011debb5e9b082f97791a31d411fa58987fcfb6cfd",
+    "0.45": "5169308e5db2fa49cc02ea3f8f65da6938a3f458a6aca4ae617adbf3f1d2f545",
+    "0.6": "4cc3030ef3979cdec6b54f95a3dcb750e23e4449e44c41675eb1d22d2e731d8e",
+    "0.75": "14893c7ef24f3b5c64f2ef0f07cfd91019920b5eb9e97f13f4f9db19e0a03eb5"
+  },
+  "code_pin": {
+    "selective_evaluation/delayed_feedback_calibration/src/delayed_feedback_calibration/estimators.py": "1e52074e98fa45da424be900f6c93514afe07862c60e31a7d507d4596e136dde",
+    "selective_evaluation/delayed_feedback_calibration/src/delayed_feedback_calibration/native_bridge.py": "5b8e00343dc6f5a1c2cb1235d63888fe0ce3d832f3d585cbd2d6151f719996d6",
+    "selective_evaluation/delayed_feedback_calibration/configs/full.yaml": "aa3f0581494e0a505d42fac0dd8abc602f9f747fa8412c0e247d51a2fc0b7470",
+    "native/delayed_feedback_rust/Cargo.toml": "2a781e755267879c67be874345b24b2e8b206bf0e763dad9e641824f61083668",
+    "native/delayed_feedback_rust/Cargo.lock": "36585790f57d5a5d789213facfa26791a8a57326336e7ca9e332bad92893f426",
+    "benchmarks/run_native_benchmark.py": "c1da63ccc461eff1ab643838361ef44c2507ceb8d87d601f0f28c05609755d9d",
+    "native/delayed_feedback_rust/src/lib.rs": "17e1b47d70684b0e2b6768492ed0be91dd54143b51a7beb01150c6338abe5839",
+    "native/delayed_feedback_rust/src/python.rs": "38e50187de6c8d1bdcbdd21f0fdcf19a759da6822cd98aa5bb3c3c6e6c2d13ab"
+  },
+  "outputs": [
+    "manifest.json",
+    "native_benchmark_parity.csv",
+    "native_benchmark_raw_timings.csv",
+    "native_benchmark_summary.csv",
+    "rust_parity_and_scaling.png",
+    "rust_speedup.png"
+  ]
+}

@@ -87,6 +87,23 @@ MSE differences across policies are within replication noise. Pilot Neyman gives
 
 Raw files: `selective_evaluation/budgeted_audit_allocation/results/main_summary.csv`, `main_replications.csv`, `budget_curve.csv`, `icc_sweep.csv`, `summary.json`, `manifest.json`.
 
+## 3. Native Rust parallel estimator benchmark
+
+Protocol: identical NumPy-seeded draws per replication (`seed + 10000 * delay_index + rep`) passed to the Rust PyO3 + Rayon estimator kernel (`native/delayed_feedback_rust`). Pooled delays `[0.0, 0.15, 0.3, 0.45, 0.6, 0.75]`, `R = 20,000` per delay (`120,000` replications total), `n = 1,500`. Hardware: AMD Ryzen 9 5950X (16 cores / 32 threads).
+
+| Engine | Threads | Measured reps | Wall time (s), median [IQR] | Throughput (reps/s) | vs. Python estimators | vs. full Python |
+|---|---:|---:|---:|---:|---:|---:|
+| Python estimators only | 1 | 3,000 | 19.182 (1 run) | 156.4 | 1.00× | 2.59× |
+| Full Python `simulate_replication` | 1 | 600 | 9.952 (1 run) | 60.3 | — | 1.00× |
+| NumPy draws (common stage) | — | 120,000 | 29.840 (1 run) | 4,021.4 | — | — |
+| Rust (Rayon) | 1 | 120,000 | 50.541 [0.313] | 2,374.3 | 15.18× | 39.38× |
+| Rust (Rayon) | 2 | 120,000 | 27.342 [1.585] | 4,388.9 | 28.06× | 72.79× |
+| Rust (Rayon) | 4 | 120,000 | 12.936 [0.315] | 9,276.1 | 59.31× | 153.86× |
+| Rust (Rayon) | 8 | 120,000 | 7.562 [0.046] | 15,869.8 | 101.47× | 263.22× |
+| Rust (Rayon) | 16 | 120,000 | 4.823 [0.025] | 24,882.2 | 159.10× | 412.70× |
+
+Pointwise parity on identical draws (`500` replications per delay, `3,000` total): `naive` and `calibrated` exact `0` difference; `ipw` max `1.22e-15` estimate (`7.01e-16` SE); `dr` max `1.89e-15` estimate (`2.08e-16` SE). Thread counts `1, 2, 4, 8, 16` produce bit-identical estimates and identical summary SHA-256 digests. Raw files: `benchmarks/results/native_benchmark_summary.csv`, `benchmarks/results/native_benchmark_raw_timings.csv`, `benchmarks/results/native_benchmark_parity.csv`, `benchmarks/results/manifest.json` (with `code_pin`); figures `benchmarks/results/rust_speedup.png`, `benchmarks/results/rust_parity_and_scaling.png`.
+
 ## Notes
 
 - Both studies are synthetic simulations with fixed seeds and parametric designs; estimates and coverage describe these setups only.
