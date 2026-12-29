@@ -1,6 +1,6 @@
 # Results
 
-Full numerical tables for the two simulation studies in Assay-Statistics. Every value is read from the committed `results/` files; commands and environments are in [REPRODUCIBILITY.md](REPRODUCIBILITY.md).
+Full numerical tables for the two simulation studies in Assay. Every value is read from the committed `results/` files; commands and environments are in [REPRODUCIBILITY.md](REPRODUCIBILITY.md).
 
 ## 1. Delayed feedback calibration
 
