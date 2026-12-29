@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="660" viewBox="0 0 1140 660" role="img" aria-label="Rust Monte Carlo estimator engine: identical NumPy draws, Rayon parallel estimators, bit-exact thread invariance, and SHA-256 receipt">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+    <style>
+      text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .title { font-size: 14.5px; font-weight: 700; fill: #0F172A; }
+      .body { font-size: 12.2px; fill: #334155; }
+      .mono { font-family: "Cascadia Mono", Consolas, "DejaVu Sans Mono", Menlo, monospace; font-size: 11px; fill: #475569; }
+      .label { font-size: 10.6px; fill: #64748B; }
+      .accent-terra { fill: #C85A32; }
+      .accent-teal { fill: #2A7B6F; }
+      .accent-navy { fill: #1B365D; }
+      .light-text { fill: #E2E8F0; }
+    </style>
+  </defs>
+
+  <rect width="1140" height="660" fill="#FFFFFF"/>
+
+  <text x="40" y="42" font-size="22" font-weight="700" fill="#1B365D">Rust Monte Carlo estimator engine</text>
+  <text x="40" y="66" font-size="12.8" fill="#64748B">identical NumPy draws in · bit-exact thread-invariant estimates out · SHA-256 run receipt</text>
+
+  <!-- Node A: NumPy seeded draws -->
+  <rect x="60" y="96" width="520" height="86" rx="10" fill="#F4F7FA" stroke="#1B365D" stroke-width="1.6"/>
+  <text x="80" y="124" class="title accent-navy">NumPy seeded draws (per replication)</text>
+  <text x="80" y="146" class="mono">rng = default_rng(seed + 10000·k + rep)</text>
+  <text x="80" y="165" class="mono">channel · z · selected · observed_time · observed_event</text>
+
+  <!-- Node B: Python reference oracle -->
+  <rect x="660" y="96" width="400" height="86" rx="10" fill="#FFFFFF" stroke="#2A7B6F" stroke-width="1.6"/>
+  <text x="680" y="124" class="title accent-teal">Python reference estimators (oracle)</text>
+  <text x="680" y="146" class="body">estimators.estimate_from_inputs</text>
+  <text x="680" y="165" class="mono">naive · ipw · dr · calibrated + SEs</text>
+
+  <!-- Node C: PyO3 boundary -->
+  <rect x="60" y="226" width="520" height="82" rx="10" fill="#FFFFFF" stroke="#1B365D" stroke-width="1.6"/>
+  <text x="80" y="252" class="title">PyO3 boundary · assay_delayed_rust</text>
+  <text x="80" y="273" class="body">borrowed NumPy views → owned buffers → GIL released (py.detach)</text>
+  <text x="80" y="292" class="mono">run_replications(z, channel, selected, time, event, H, n_bins, threads)</text>
+
+  <!-- Node D: Rayon pool -->
+  <rect x="60" y="348" width="520" height="96" rx="10" fill="#FFFFFF" stroke="#1B365D" stroke-width="1.6"/>
+  <text x="80" y="374" class="title">Rayon pool · threads = N (1..64)</text>
+  <text x="80" y="396" class="mono">pool.install(|| (0..R).into_par_iter().map(estimate_one).collect())</text>
+  <text x="80" y="417" class="body">per replication: logistic Newton · KM censoring · weighted QR AIPW · binned KM</text>
+
+  <!-- Node E: ordered outputs -->
+  <rect x="60" y="486" width="520" height="82" rx="10" fill="#F4F7FA" stroke="#1B365D" stroke-width="1.6"/>
+  <text x="80" y="512" class="title">Ordered outputs · (R, 4) estimates and (R, 4) SEs</text>
+  <text x="80" y="534" class="body">indexed parallel collect preserves replication order</text>
+  <text x="80" y="552" class="body">no cross-replication floating-point reduction</text>
+
+  <!-- Node F: parity check -->
+  <rect x="660" y="222" width="400" height="80" rx="10" fill="#FFFFFF" stroke="#C85A32" stroke-width="1.6"/>
+  <text x="680" y="250" class="title accent-terra">Check 1 · pointwise parity</text>
+  <text x="680" y="272" class="body">max |Rust − Python| &lt; 1e-12 on identical draws</text>
+  <text x="680" y="291" class="mono">all four methods · estimates and SEs</text>
+
+  <!-- Node G: thread invariance -->
+  <rect x="660" y="322" width="400" height="80" rx="10" fill="#FFFFFF" stroke="#2A7B6F" stroke-width="1.6"/>
+  <text x="680" y="350" class="title accent-teal">Check 2 · thread invariance</text>
+  <text x="680" y="372" class="body">threads = 1 vs 4 vs 16: array bytes identical</text>
+  <text x="680" y="391" class="mono">np.array_equal · summary dict · SHA-256 digest</text>
+
+  <!-- Node H: SHA-256 receipt -->
+  <rect x="660" y="442" width="400" height="98" rx="10" fill="#1B365D" stroke="#1B365D" stroke-width="1.6"/>
+  <text x="680" y="470" font-size="14.5" font-weight="700" fill="#FFFFFF">Canonical JSON → SHA-256 run receipt</text>
+  <text x="680" y="492" class="mono light-text">canonical = json.dumps(summary, sort_keys=True,</text>
+  <text x="680" y="509" class="mono light-text">  separators=(",", ":"), allow_nan=False)</text>
+  <text x="680" y="526" class="mono light-text">receipt = sha256_hex(canonical) → 64 hex chars</text>
+
+  <!-- Connectors -->
+  <path d="M580 139 H652" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="616" y="131" text-anchor="middle" class="label">same draws</text>
+
+  <path d="M320 182 V218" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="330" y="206" class="label">draw once</text>
+
+  <path d="M320 308 V340" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="330" y="330" class="label">batch (R, n)</text>
+
+  <path d="M320 444 V478" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="330" y="466" class="label">ordered collect</text>
+
+  <path d="M860 182 V214" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="870" y="203" class="label">oracle estimates</text>
+
+  <path d="M580 512 H616 V362 H652" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="584" y="504" class="label">threads = 1, 4, 16</text>
+
+  <path d="M580 544 H632 V491 H652" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="584" y="563" class="label">ordered results</text>
+
+  <path d="M1060 262 H1100 V491 H1066" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M1060 362 H1100" fill="none" stroke="#475569" stroke-width="1.6"/>
+
+  <!-- Footer -->
+  <text x="60" y="616" class="label">Pure safe-Rust estimator core in native/delayed_feedback_rust · random draws are never reimplemented in Rust, so both engines consume identical inputs.</text>
+  <text x="60" y="634" class="label">Seed rule: seed + 10000 · delay_index + rep (per-delay NumPy default_rng stream, parallel to the study CLI).</text>
+</svg>

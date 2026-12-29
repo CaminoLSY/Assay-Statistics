@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="#studies">Studies</a> · <a href="#results">Results</a> · <a href="RESULTS.md">All results</a> · <a href="REPRODUCIBILITY.md">Reproduce</a>
+  <a href="#studies">Studies</a> · <a href="#results">Results</a> · <a href="#native-rust-engine">Native engine</a> · <a href="RESULTS.md">All results</a> · <a href="REPRODUCIBILITY.md">Reproduce</a>
 </p>
 
 ![Assay · Statistics study map](assets/assay-overview.svg)
@@ -44,6 +44,14 @@
 
 All tables (16 dropout levels, budget and ICC sweeps): [RESULTS.md](RESULTS.md).
 
+## Native Rust Engine
+
+![Rust Monte Carlo estimator engine](assets/rust-mc-architecture.svg)
+
+`native/delayed_feedback_rust` is an optional PyO3 + Rayon extension (`assay_delayed_rust`) that evaluates the four delayed-feedback estimators from the same NumPy-seeded draws. Outputs agree pointwise with the Python reference (`max |Rust - Python| < 1e-12`) and are bit-exact identical across thread counts because each replication is computed independently and collected by index; canonical JSON summaries are hashed into a SHA-256 run receipt. Build, test, and benchmark commands are in [native/delayed_feedback_rust/README.md](native/delayed_feedback_rust/README.md).
+
+<!-- BENCHMARK_RESULTS -->
+
 ## Data
 
 Synthetic simulations only; no external data, models, or weights.
@@ -62,4 +70,4 @@ MIT License ([LICENSE](LICENSE)).
 
 ## 中文
 
-选择性评测与预算审计仿真：流失延迟 0 → 0.75 时 naive 偏差 -0.050 → -0.228（覆盖率跌至 0.00），IPW / DR / KM 最大绝对偏差 0.006、覆盖率 0.92–1.00；预算审计中 pilot Neyman 区间覆盖 0.857（名义 0.95）。全表见 [RESULTS.md](RESULTS.md)。
+选择性评测与预算审计仿真：流失延迟 0 → 0.75 时 naive 偏差 -0.050 → -0.228（覆盖率跌至 0.00），IPW / DR / KM 最大绝对偏差 0.006、覆盖率 0.92–1.00；预算审计中 pilot Neyman 区间覆盖 0.857（名义 0.95）。全表见 [RESULTS.md](RESULTS.md)。另含可选 Rust 原生估计引擎（PyO3 + Rayon）：与 Python 参考逐点误差 < 1e-12、不同线程数结果逐位一致，并生成 SHA-256 运行摘要，详见 [native/delayed_feedback_rust/README.md](native/delayed_feedback_rust/README.md)。

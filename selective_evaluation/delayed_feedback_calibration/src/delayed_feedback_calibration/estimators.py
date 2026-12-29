@@ -120,29 +120,28 @@ def _fit_outcome_model(z: np.ndarray, channel: np.ndarray, pseudo: np.ndarray,
     return beta
 
 
-def simulate_replication(config: dict[str, Any], delay: float, seed: int) -> dict[str, float]:
-    rng = np.random.default_rng(seed)
-    n = int(config["population"])
+def estimate_from_inputs(
+    channel: np.ndarray,
+    z: np.ndarray,
+    selected: np.ndarray,
+    observed_time: np.ndarray,
+    observed_event: np.ndarray,
+    config: dict[str, Any],
+) -> dict[str, float]:
+    """Estimate the four methods and their standard errors from drawn replication arrays.
+
+    Inputs are the per-unit arrays produced by the data-generating process in
+    ``simulate_replication``; no random numbers are drawn here. Shared by the
+    Python reference path and the parity bridge to the native Rust engine.
+    """
+    channel = np.asarray(channel)
+    z = np.asarray(z, dtype=float)
+    selected = np.asarray(selected, dtype=bool)
+    observed_time = np.asarray(observed_time, dtype=float)
+    observed_event = np.asarray(observed_event, dtype=float)
+    n = len(z)
     horizon = float(config["horizon"])
-    shares = np.array([c["share"] for c in config["channels"]], dtype=float)
-    shares = shares / shares.sum()
-    channel = rng.choice(len(shares), size=n, p=shares)
-    z = rng.normal(size=n)
-    rate = _event_rate(z, channel, config)
-    theta = true_theta(config)
-
-    event_time = rng.exponential(1.0 / rate)
-    dropout = rng.random(n) < delay
-    censor_time = np.where(dropout, rng.uniform(0.0, horizon, size=n), horizon)
-    followup = np.minimum(censor_time, horizon)
-    select_prob = _select_prob(z, channel, config)
-    selected = rng.random(n) < select_prob
-    observed_time = np.minimum(event_time, followup)
-    observed_event = ((event_time <= followup) & (event_time <= horizon)).astype(float)
-    observed_time = np.where(selected, observed_time, 0.0)
-    observed_event = np.where(selected, observed_event, 0.0)
-
-    results: dict[str, float] = {"theta_true": theta}
+    results: dict[str, float] = {}
 
     # 1) naive truncation: observed event fraction among selected units
     n_sel = max(int(selected.sum()), 1)
@@ -208,6 +207,54 @@ def simulate_replication(config: dict[str, Any], delay: float, seed: int) -> dic
         variance += share * share * var_b
     results["calibrated_est"] = float(calibrated)
     results["calibrated_se"] = float(np.sqrt(max(variance, 1e-12)))
+    return results
+
+
+def draw_replication_inputs(config: dict[str, Any], delay: float, seed: int) -> dict[str, np.ndarray]:
+    """Draw the unit-level arrays of one replication from the simulation design.
+
+    Randomness stays in NumPy so the Python reference and the native Rust
+    estimator kernel can consume bit-for-bit identical draws.
+    """
+    rng = np.random.default_rng(seed)
+    n = int(config["population"])
+    horizon = float(config["horizon"])
+    shares = np.array([c["share"] for c in config["channels"]], dtype=float)
+    shares = shares / shares.sum()
+    channel = rng.choice(len(shares), size=n, p=shares)
+    z = rng.normal(size=n)
+    rate = _event_rate(z, channel, config)
+
+    event_time = rng.exponential(1.0 / rate)
+    dropout = rng.random(n) < delay
+    censor_time = np.where(dropout, rng.uniform(0.0, horizon, size=n), horizon)
+    followup = np.minimum(censor_time, horizon)
+    select_prob = _select_prob(z, channel, config)
+    selected = rng.random(n) < select_prob
+    observed_time = np.minimum(event_time, followup)
+    observed_event = ((event_time <= followup) & (event_time <= horizon)).astype(float)
+    observed_time = np.where(selected, observed_time, 0.0)
+    observed_event = np.where(selected, observed_event, 0.0)
+    return {
+        "channel": channel,
+        "z": z,
+        "selected": selected,
+        "observed_time": observed_time,
+        "observed_event": observed_event,
+    }
+
+
+def simulate_replication(config: dict[str, Any], delay: float, seed: int) -> dict[str, float]:
+    inputs = draw_replication_inputs(config, delay, seed)
+    theta = true_theta(config)
+
+    results: dict[str, float] = {"theta_true": theta}
+    results.update(
+        estimate_from_inputs(
+            inputs["channel"], inputs["z"], inputs["selected"],
+            inputs["observed_time"], inputs["observed_event"], config,
+        )
+    )
 
     for method in METHODS:
         est = results[f"{method}_est"]

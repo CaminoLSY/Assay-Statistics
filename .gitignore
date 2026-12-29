@@ -8,6 +8,12 @@ __pycache__/
 *.egg-info/
 .venv/
 
+# native build artifacts
+target/
+*.pyd
+*.dll
+*.so
+
 # local data and run artifacts
 data/
 runs/

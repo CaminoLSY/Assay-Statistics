@@ -16,20 +16,33 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - name: Install tooling
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "ruff==0.16.4" "pytest==9.1.1"
-      - name: Install local studies
+          python -m pip install "ruff==0.16.4" "pytest==9.1.1" "maturin>=1.7,<2"
+      - name: Rust format, lint, and unit tests
         run: |
-          for p in $(find . -name pyproject.toml -not -path './.git/*' | sort); do
-            python -m pip install -e "$(dirname "$p")"
+          cargo fmt --manifest-path native/delayed_feedback_rust/Cargo.toml --check
+          cargo clippy --manifest-path native/delayed_feedback_rust/Cargo.toml --all-targets --features python -- -D warnings
+          cargo test --manifest-path native/delayed_feedback_rust/Cargo.toml
+      - name: Install local packages
+        run: |
+          for p in $(find . -name pyproject.toml -not -path './.git/*' -not -path '*/target/*' | sort); do
+            d=$(dirname "$p")
+            if grep -q '^\[tool.maturin\]' "$p"; then
+              python -m pip install "$d"
+            else
+              python -m pip install -e "$d"
+            fi
           done
       - name: Lint
         run: ruff check .
       - name: Test
         run: |
-          for p in $(find . -name pyproject.toml -not -path './.git/*' | sort); do
+          for p in $(find . -name pyproject.toml -not -path './.git/*' -not -path '*/target/*' | sort); do
             d=$(dirname "$p")
             if grep -q '^\[project\]' "$p"; then pytest -q "$d"; fi
           done
