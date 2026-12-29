@@ -1,0 +1,5 @@
+regime,policy,n_replications,max_abs_diff_estimates,max_abs_diff_se,masks_exact,flags_exact,chunk_consistent,parity_ok
+null_effect,adaptive,100,0.000e+00,0.000e+00,True,True,True,True
+null_effect,uniform,100,0.000e+00,0.000e+00,True,True,True,True
+alt_effect,adaptive,100,0.000e+00,0.000e+00,True,True,True,True
+alt_effect,uniform,100,0.000e+00,0.000e+00,True,True,True,True

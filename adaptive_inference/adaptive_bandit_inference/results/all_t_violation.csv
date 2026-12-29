@@ -1,0 +1,9 @@
+regime,policy,method,n_violations,n_replications,violation_rate,violation_mc_se,nominal_alpha,exceeds_alpha
+null_effect,adaptive,aipw_wald,8215,10000,0.8215,0.0038293308814987504,0.05,True
+null_effect,adaptive,aipw_time_uniform_cs,0,10000,0.0,0.0,0.05,False
+null_effect,uniform,aipw_wald,7821,10000,0.7821,0.004128190765940934,0.05,True
+null_effect,uniform,aipw_time_uniform_cs,0,10000,0.0,0.0,0.05,False
+alt_effect,adaptive,aipw_wald,8277,10000,0.8277,0.0037764098029742484,0.05,True
+alt_effect,adaptive,aipw_time_uniform_cs,0,10000,0.0,0.0,0.05,False
+alt_effect,uniform,aipw_wald,7803,10000,0.7803,0.004140433672938138,0.05,True
+alt_effect,uniform,aipw_time_uniform_cs,0,10000,0.0,0.0,0.05,False

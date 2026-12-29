@@ -79,7 +79,15 @@ The implementation tests the closed interval `|S_t(Δ)| ≤ c_t`, a superset of 
 
 ## Key Results
 
-<!-- BENCHMARK_RESULTS -->
+Seed-deterministic Monte Carlo (`R = 10,000` per regime × policy cell, `T = 2,000`; Python reference and Rust pointwise error `0.0` on parity subset):
+
+- **Final-`T` estimation under adaptive assignment (`alt_effect`, `Δ = 0.10`)**: naive bias `+0.00204 ± 0.00025` (~8 MC SE); IPW `+0.00010 ± 0.00036`; online AIPW `+0.00008 ± 0.00026`.
+- **Simultaneous coverage across `K` peeks (`null_effect`, adaptive policy)**: naive Wald `0.9499` (`K = 1`) → `0.4963` (`K = 100`); AIPW Wald `0.9530` → `0.5661`; time-uniform CS `1.0000` → `1.0000`.
+- **All-`t` violation rate `P(∃ t : true Δ excluded)`** across `t = 1..T` (`2,000` steps): AIPW fixed Wald reaches `0.78–0.83` (far above `0.05`), whereas time-uniform CS records **`0 / 10,000` (`0.0000`)** — conservative due to the Hoeffding variance bound (`V = B²`), documented in Limitations.
+
+![adaptive_bias_and_width.png](results/adaptive_bias_and_width.png)
+
+![simultaneous_coverage_vs_peeks.png](results/simultaneous_coverage_vs_peeks.png)
 
 Verified at commit time from the committed code and tests (no benchmark-dependent claims here):
 

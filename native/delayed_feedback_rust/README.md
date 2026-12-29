@@ -138,7 +138,16 @@ Outputs written atomically (sibling temp file, `flush`, `os.fsync`, `os.replace`
 
 An earlier estimator-only comparison omitted NumPy draw time on the Rust side and was superseded by this matched-scope end-to-end protocol.
 
-<!-- BENCHMARK_RESULTS -->
+Matched-scope end-to-end results (tables generated into `benchmarks/results/`; see root README for the full table and figures):
+
+| Engine | Threads | Measured reps | Wall time (s), median [IQR] | Throughput (reps/s) | End-to-end speedup vs. Python full |
+|---|---:|---:|---:|---:|---:|
+| Python full (draw + estimate) | — | 8000 | 46.4329 [0.1279] | 172.3 | 1.00× |
+| Rust native Philox e2e (draw + estimate) | 1 | 8000 | 4.8205 [0.0501] | 1,659.6 | 9.63× |
+| Rust native Philox e2e (draw + estimate) | 2 | 8000 | 2.4559 [0.0394] | 3,257.4 | 18.91× |
+| Rust native Philox e2e (draw + estimate) | 4 | 8000 | 1.1003 [0.0868] | 7,270.7 | 42.20× |
+| Rust native Philox e2e (draw + estimate) | 8 | 8000 | 0.4493 [0.0360] | 17,805.4 | 103.34× |
+| Rust native Philox e2e (draw + estimate) | 16 | 8000 | 0.3601 [0.0075] | 22,214.4 | 128.93× |
 
 ## Safety and limitations
 

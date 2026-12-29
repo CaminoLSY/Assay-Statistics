@@ -9,24 +9,37 @@ permissions:
   contents: read
 
 jobs:
-  native-parity:
+  studies:
+    name: studies (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
           cache: pip
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
       - name: Install packages
+        shell: bash
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "maturin>=1.7,<2" "pytest==9.1.1"
-          python -m pip install ./native/delayed_feedback_rust
-          python -m pip install -e ./selective_evaluation/delayed_feedback_calibration
-      - name: Parity and thread invariance
-        run: pytest -q native/delayed_feedback_rust
+          python -m pip install "maturin>=1.7,<2" "pytest==9.1.1" "numpy>=1.24" "pandas>=2.0" "matplotlib>=3.7" "pyyaml>=6.0"
+          for p in $(find . -name pyproject.toml -not -path './.git/*' -not -path '*/target/*' | sort); do
+            d=$(dirname "$p")
+            if grep -q '^\[tool\.maturin\]' "$p"; then
+              python -m pip install --no-deps "$d"
+            else
+              python -m pip install --no-deps -e "$d"
+            fi
+          done
+      - name: Run all study test suites
+        shell: bash
+        run: |
+          for p in $(find . -name pyproject.toml -not -path './.git/*' -not -path '*/target/*' | sort); do
+            d=$(dirname "$p")
+            if grep -q '^\[project\]' "$p"; then pytest -q "$d"; fi
+          done

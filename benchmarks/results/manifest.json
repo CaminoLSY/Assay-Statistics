@@ -1,0 +1,158 @@
+{
+  "schema": "assay-native-benchmark-manifest/v2",
+  "timestamp_utc": "2026-12-29T12:49:12Z",
+  "finished_utc": "2026-12-29T12:52:58Z",
+  "command": "python benchmarks/run_native_benchmark.py --config selective_evaluation/delayed_feedback_calibration/configs/full.yaml --output benchmarks/results",
+  "git_commit": "4a058e200fefa562127259a7cf1c8a9c2df81479c00b53eeec5f3e3228977abc",
+  "smoke": false,
+  "scope": "matched_end_to_end_draw_plus_estimate",
+  "host": {
+    "cpu_model": "AMD Ryzen 9 5950X 16-Core Processor",
+    "physical_cores": 16,
+    "logical_cores": 32,
+    "ram_gb": 63.9,
+    "os": "Windows-11-10.0.26300-SP0",
+    "system": "Windows",
+    "machine": "AMD64"
+  },
+  "runtime": {
+    "python": "3.14.6",
+    "numpy": "2.6.0",
+    "pandas": "3.1.2",
+    "matplotlib": "3.11.2",
+    "assay_delayed_rust": "0.1.0",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)"
+  },
+  "seed": 0,
+  "theta_true": 0.6479182529950614,
+  "theta_true_by_delay": {
+    "0": 0.6479182529950614,
+    "0.25": 0.6479182529950614,
+    "0.5": 0.6479182529950614,
+    "0.75": 0.6479182529950614
+  },
+  "workload": {
+    "delay_values": [
+      0.0,
+      0.25,
+      0.5,
+      0.75
+    ],
+    "replications_per_delay": 2000,
+    "measured_reps_total_per_trial": 8000,
+    "population": 1500,
+    "horizon": 1.0,
+    "n_bins": 5,
+    "threads": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "rust_timed_repetitions": 5,
+    "python_timed_repetitions": 3,
+    "diagnostic_threads": [
+      1,
+      16
+    ],
+    "diagnostic_timed_repetitions": 5,
+    "warmup_reps": 8,
+    "parity_replications_per_delay": 500,
+    "parity_delay_values": [
+      0.0,
+      0.15,
+      0.3,
+      0.45,
+      0.6,
+      0.75
+    ],
+    "python_seed_rule": "seed + 10000 * delay_index + rep",
+    "timed_python_functions": "draw_replication_inputs + estimate_from_inputs",
+    "shared_analytic_truth": "true_theta(config) computed once before timing",
+    "matched_scope_exact_equal_to_simulate_replication": true,
+    "native_rng": "Philox4x32-10 counter-based",
+    "native_stream_key": "SplitMix64(seed xor delay_bits * 0x9E3779B97F4A7C15) -> two 32-bit key words",
+    "native_counter": "[rep_lo, rep_hi, block, 0]",
+    "rust_timed_call": "assay_delayed_rust.run_native_e2e (single delay level per call)",
+    "diagnostic_note": "estimator_only_on_numpy_draws rows are excluded from headline end-to-end speedups"
+  },
+  "config_snapshot": {
+    "population": 1500,
+    "horizon": 1.0,
+    "n_bins": 5,
+    "channels": [
+      {
+        "share": 0.45,
+        "base_rate": 0.7,
+        "select_intercept": 1.5,
+        "select_slope": 0.6
+      },
+      {
+        "share": 0.55,
+        "base_rate": 1.5,
+        "select_intercept": -0.4,
+        "select_slope": -0.6
+      }
+    ],
+    "risk_slope": 0.5,
+    "seed": 0,
+    "delay_values": [
+      0.0,
+      0.05,
+      0.1,
+      0.15,
+      0.2,
+      0.25,
+      0.3,
+      0.35,
+      0.4,
+      0.45,
+      0.5,
+      0.55,
+      0.6,
+      0.65,
+      0.7,
+      0.75
+    ]
+  },
+  "parity_tolerance": 1e-12,
+  "max_abs_parity_error": 1.887379141862766e-15,
+  "thread_invariant": true,
+  "estimator_only_thread_invariant": true,
+  "native_e2e_output_sha256_by_delay": {
+    "0": "ce6bf58519dc442183e88bc3ebcd187c9120e8b7e480a3b51e744c0a7d6130c9",
+    "0.25": "f52f82a4d6308c2dca565a38036486862fd4cd3d0ecca48616aed1242e84f9df",
+    "0.5": "49a23f2a244312718c36841b01fa8503932ba4e16efd44de8b2432879f68a27b",
+    "0.75": "8ce978b4c6861067f84f6cd7135963ce6b7565a69f44b5ae069ad450ddb1e10e"
+  },
+  "equivalence_summary": {
+    "corrected_methods_max_abs_bias_diff_z": 0.9104872474766326,
+    "corrected_methods_max_abs_coverage_diff_z": 2.24308861636819,
+    "all_methods_max_abs_bias_diff_z": 1.322023074041514
+  },
+  "code_pin": {
+    "selective_evaluation/delayed_feedback_calibration/src/delayed_feedback_calibration/estimators.py": "1e52074e98fa45da424be900f6c93514afe07862c60e31a7d507d4596e136dde",
+    "selective_evaluation/delayed_feedback_calibration/src/delayed_feedback_calibration/native_bridge.py": "804056122f86aef276e17183078ed9d0af2da1cefa5a8ef660b7bcf99da81d90",
+    "selective_evaluation/delayed_feedback_calibration/configs/full.yaml": "aa3f0581494e0a505d42fac0dd8abc602f9f747fa8412c0e247d51a2fc0b7470",
+    "native/delayed_feedback_rust/Cargo.toml": "2a781e755267879c67be874345b24b2e8b206bf0e763dad9e641824f61083668",
+    "native/delayed_feedback_rust/Cargo.lock": "36585790f57d5a5d789213facfa26791a8a57326336e7ca9e332bad92893f426",
+    "benchmarks/run_native_benchmark.py": "2d22e472505ed16f5e63bfae4c613d0536e7bcac0bcd53ac8195cd439e1a53ec",
+    "native/delayed_feedback_rust/src/dgp.rs": "ab6d5db8b4040f3794903f634c062ddd308ceb059635486a2b1a09c1e423a371",
+    "native/delayed_feedback_rust/src/lib.rs": "5801afcf83f702e78a09da8f4d40a6d1d51b9933a04b486a070154338097c530",
+    "native/delayed_feedback_rust/src/philox.rs": "329ba69bc07a9dc90e46889fb26c291a9eea587aa532dca949d6d069c42a5ef2",
+    "native/delayed_feedback_rust/src/python.rs": "d42992eb0c85ade423ef66d7f533b1df34a48d35699ece48c9b80ef91b1fc9aa"
+  },
+  "outputs": [
+    "end_to_end_by_delay.csv",
+    "end_to_end_speedup.png",
+    "end_to_end_summary.csv",
+    "end_to_end_throughput.png",
+    "manifest.json",
+    "native_benchmark_parity.csv",
+    "native_benchmark_summary.csv",
+    "native_benchmark_trials.csv",
+    "native_equivalence.png",
+    "native_statistical_equivalence.csv"
+  ]
+}

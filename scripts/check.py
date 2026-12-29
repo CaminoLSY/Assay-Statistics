@@ -1,116 +1,62 @@
-"""Local developer checks mirroring CI: rustfmt, clippy, cargo test, ruff, and per-project pytest."""
+"""Local developer gate: Rust fmt/clippy/test + ruff + per-study pytest (stdlib runner)."""
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-NATIVE_MANIFEST = REPO_ROOT / "native" / "delayed_feedback_rust" / "Cargo.toml"
-SKIP_DIRS = {".git", ".pytest_cache", ".ruff_cache", "__pycache__", ".venv", "target", "node_modules"}
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def find_cargo() -> Path | None:
-    """Locate cargo on PATH or in the default rustup install directory."""
+def find_cargo() -> str:
     found = shutil.which("cargo")
     if found:
-        return Path(found)
-    suffix = ".exe" if os.name == "nt" else ""
-    candidate = Path.home() / ".cargo" / "bin" / f"cargo{suffix}"
-    return candidate if candidate.is_file() else None
+        return found
+    home_cargo = Path.home() / ".cargo" / "bin" / ("cargo.exe" if sys.platform == "win32" else "cargo")
+    if home_cargo.is_file():
+        return str(home_cargo)
+    raise SystemExit("cargo not found on PATH or ~/.cargo/bin")
 
 
-def build_env(cargo: Path | None) -> dict[str, str]:
-    env = dict(os.environ)
-    if cargo is not None:
-        bin_dir = str(cargo.parent)
-        parts = env.get("PATH", "").split(os.pathsep)
-        if bin_dir not in parts:
-            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
-        env.setdefault("CARGO_HOME", str(cargo.parent.parent))
-    env.setdefault("PYO3_PYTHON", sys.executable)
-    return env
+def run(cmd: list[str], label: str) -> None:
+    print(f"[check] {label}", flush=True)
+    proc = subprocess.run(cmd, cwd=ROOT, check=False)
+    if proc.returncode != 0:
+        raise SystemExit(f"[check] FAILED ({proc.returncode}): {label}")
 
 
-def run_step(name: str, command: list[str], env: dict[str, str]) -> bool:
-    print(f"==> {name}: {' '.join(command)}", flush=True)
-    proc = subprocess.run(command, cwd=REPO_ROOT, env=env)
-    ok = proc.returncode == 0
-    print(f"[{'PASS' if ok else 'FAIL'}] {name}", flush=True)
-    return ok
-
-
-def project_dirs() -> list[Path]:
-    dirs: list[Path] = []
-    for path in sorted(REPO_ROOT.rglob("pyproject.toml")):
-        if any(part in SKIP_DIRS for part in path.relative_to(REPO_ROOT).parts):
-            continue
-        text = path.read_text(encoding="utf-8")
-        if any(line.strip() == "[project]" for line in text.splitlines()):
-            dirs.append(path.parent)
-    return dirs
-
-
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--skip-rust", action="store_true", help="Skip cargo fmt, clippy, and cargo test")
-    args = parser.parse_args(argv)
+    parser.add_argument("--python", default=sys.executable, help="Python interpreter for pytest/ruff (default: current)")
+    args = parser.parse_args()
+    py = args.python
 
     cargo = find_cargo()
-    env = build_env(cargo)
-    results: list[tuple[str, bool]] = []
-    if args.skip_rust:
-        print("==> Rust checks skipped (--skip-rust)")
-    elif cargo is None:
-        print("cargo not found on PATH or under ~/.cargo/bin; install a Rust toolchain first", file=sys.stderr)
-        return 2
-    else:
-        manifest = NATIVE_MANIFEST.relative_to(REPO_ROOT).as_posix()
-        results.append((
-            "cargo fmt --check",
-            run_step(
-                "cargo fmt --check",
-                [str(cargo), "fmt", "--manifest-path", manifest, "--check"],
-                env,
-            ),
-        ))
-        results.append((
-            "cargo clippy -D warnings",
-            run_step(
-                "cargo clippy -D warnings",
-                [
-                    str(cargo), "clippy", "--manifest-path", manifest, "--all-targets",
-                    "--features", "python", "--", "-D", "warnings",
-                ],
-                env,
-            ),
-        ))
-        results.append((
-            "cargo test",
-            run_step("cargo test", [str(cargo), "test", "--manifest-path", manifest], env),
-        ))
+    crates = sorted(
+        p for p in ROOT.rglob("Cargo.toml")
+        if ".git" not in p.parts and "target" not in p.parts
+    )
+    for c in crates:
+        rel = str(c.relative_to(ROOT))
+        run([cargo, "fmt", "--manifest-path", rel, "--check"], f"cargo fmt {rel}")
+        run([cargo, "clippy", "--manifest-path", rel, "--all-targets", "--locked", "--", "-D", "warnings"], f"cargo clippy {rel}")
+        run([cargo, "test", "--manifest-path", rel, "--locked"], f"cargo test {rel}")
 
-    results.append(("ruff check .", run_step("ruff check .", [sys.executable, "-m", "ruff", "check", "."], env)))
-    for project in project_dirs():
-        rel = project.relative_to(REPO_ROOT).as_posix()
-        results.append((
-            f"pytest {rel}",
-            run_step(f"pytest {rel}", [sys.executable, "-m", "pytest", "-q", rel], env),
-        ))
+    run([py, "-m", "ruff", "check", "."], "ruff check .")
 
-    print("\nSummary:")
-    for name, ok in results:
-        print(f"  {'PASS' if ok else 'FAIL'}  {name}")
-    failed = [name for name, ok in results if not ok]
-    if failed:
-        print(f"{len(failed)} check(s) failed", file=sys.stderr)
-        return 1
-    print(f"All {len(results)} checks passed")
+    projects = sorted(
+        p for p in ROOT.rglob("pyproject.toml")
+        if ".git" not in p.parts and "target" not in p.parts
+        and "[project]" in p.read_text(encoding="utf-8")
+    )
+    for p in projects:
+        rel_dir = str(p.parent.relative_to(ROOT))
+        run([py, "-m", "pytest", "-q", rel_dir], f"pytest {rel_dir}")
+    print("[check] all checks passed", flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
