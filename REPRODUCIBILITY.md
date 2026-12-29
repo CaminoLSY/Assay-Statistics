@@ -4,7 +4,7 @@ How to recreate every number and figure in Assay. Full result tables are in [RES
 
 ## Environment
 
-- Python >= 3.10. CI runs Python 3.12 on `ubuntu-latest` with `ruff==0.16.4`, `pytest==9.1.1`, `maturin>=1.7,<2`, and a stable Rust toolchain; the committed full runs used Python 3.14.6 on Windows 11 (numpy 2.5.1, pandas 3.0.5). Both studies are CPU-only and need only `numpy`, `pandas`, `matplotlib`, and `pyyaml`. The optional native Rust engine additionally needs a stable Rust toolchain (edition 2021) and `numpy>=1.24`.
+- Python >= 3.10. CI runs Python 3.12 on `ubuntu-latest` with `ruff==0.16.4`, `pytest==9.1.1`, `maturin>=1.7,<2`, and a stable Rust toolchain; the committed full runs used Python 3.14.6 on Windows 11 (numpy 2.5.1, pandas 3.0.5). All three studies are CPU-only and need only `numpy`, `pandas`, `matplotlib`, and `pyyaml`. The two Rust engines (`native/delayed_feedback_rust` and `adaptive_inference/adaptive_bandit_inference`) additionally need a stable Rust toolchain (edition 2021), `maturin>=1.7,<2`, and `numpy>=1.24`.
 - Install the pure-Python studies editable and the optional native package as a wheel from the repository root (same split as CI):
 
 ```bash
@@ -18,7 +18,7 @@ for p in $(find . -name pyproject.toml -not -path './.git/*' -not -path '*/targe
 done
 ```
 
-- CI runs `ruff check .`, `cargo fmt --check`, `cargo clippy --all-targets --features python -- -D warnings`, `cargo test`, and `pytest -q <project-dir>` for every project with a `[project]` table: 5 tests per pure-Python study, 2 optional native-bridge tests in `delayed_feedback_calibration` (skipped when the extension is not installed), and 19 tests in `native/delayed_feedback_rust`. The native crate has 21 Rust unit tests, including Philox4x32-10 known-answer vectors. Figures are rendered with the non-interactive `Agg` backend.
+- CI runs `ruff check .`, `cargo fmt --check`, `cargo clippy --all-targets --features python -- -D warnings`, `cargo test`, and `pytest -q <project-dir>` for every project with a `[project]` table: 5 tests per pure-Python study, 2 optional native-bridge tests in `delayed_feedback_calibration` (skipped when the extension is not installed), 21 tests in `adaptive_inference/adaptive_bandit_inference`, and 19 tests in `native/delayed_feedback_rust`. The Rust crates have 21 (`native/delayed_feedback_rust`, including Philox4x32-10 known-answer vectors) and 17 (`adaptive_inference/adaptive_bandit_inference`) unit tests. Figures are rendered with the non-interactive `Agg` backend.
 
 ## 1. Delayed feedback calibration
 
@@ -80,12 +80,39 @@ pytest -q native/delayed_feedback_rust
 - **Outputs**: `end_to_end_summary.csv` and the identical `native_benchmark_summary.csv` (pooled matched-scope rows plus separated diagnostic rows: stage, engine, threads, measured replications per trial, trials, median, IQR, min, max, throughput, speedup), `end_to_end_by_delay.csv`, `native_benchmark_trials.csv` (every timed trial), `native_benchmark_parity.csv` (500 replications × 6 delays by default), `native_statistical_equivalence.csv` (bias/coverage with MC SEs and z-scores), `manifest.json` (host, runtimes, seed, `theta_true` by delay, workload, config snapshot, git commit, SHA-256 `code_pin`, parity error, thread-invariance flags and digests), and figures `end_to_end_speedup.png`, `end_to_end_throughput.png`, `native_equivalence.png`. Writes are atomic (sibling temp file, `flush`, `os.fsync`, `os.replace`).
 - **Cross-platform CI**: `.github/workflows/cross-platform.yml` runs the native parity and thread-invariance tests weekly (Monday 03:23 UTC) and on manual dispatch on `ubuntu-latest`, `windows-latest`, and `macos-latest` with Python 3.12. [scripts/check.py](scripts/check.py) mirrors the main CI checks locally and locates `cargo` on `PATH` or under the default rustup home.
 
+## 4. Adaptive bandit inference
+
+Directory: `adaptive_inference/adaptive_bandit_inference/` (mixed Rust/Python maturin package `adaptive-bandit-inference`, Rust extension `adaptive_bandit_inference._core`, pure-Python/NumPy reference in `src/adaptive_bandit_inference/reference.py`). Overview and formulas: [adaptive_inference/adaptive_bandit_inference/README.md](adaptive_inference/adaptive_bandit_inference/README.md).
+
+```bash
+python -m pip install ./adaptive_inference/adaptive_bandit_inference
+
+cd adaptive_inference/adaptive_bandit_inference
+
+# Fast CPU smoke run (T = 800, R = 300 per cell; a few seconds)
+python -m adaptive_bandit_inference.benchmark --config configs/smoke.yaml --output results_smoke
+
+# Full run: 2 regimes x 2 policies x 10,000 replications (about 10 seconds on 16 cores)
+python -m adaptive_bandit_inference.benchmark --config configs/full.yaml --output results
+
+# Rust checks for the study crate (maturin enables the optional `python` feature)
+cargo fmt --check
+cargo test --locked
+cargo clippy --all-targets --locked --features python -- -D warnings
+```
+
+- **Design and seeds** (`configs/full.yaml`): horizon `T = 2000`, `R = 10,000` replications per cell, regimes `null_effect` (`p0 = p1 = 0.50`, `Δ = 0`) and `alt_effect` (`p0 = 0.45`, `p1 = 0.55`, `Δ = 0.10`), policies `adaptive` (softmax `η = 16` with `ε = 0.30` uniform exploration, `π_min = 0.15`, score bound `B = 1/π_min = 20/3`) and `uniform` (`π = 0.5`, `B = 2`), `prior_strength = 1.0`, `α = 0.05`, `t_scale = 250`, canonical peek grid `t_k = 20k` (`n_peeks = 100`), prefix peek counts `K ∈ {1, 5, 10, 20, 50, 100}`, base `seed = 0`. Cell seed is `seed + 10000 · regime_index + 1000 · policy_index`; replication `rep` draws `numpy.random.default_rng(cell_seed + rep).random((T, 2))` (`(u_select, u_reward)`). The smoke config uses `T = 800`, `R = 300`, `t_scale = 100`.
+- **Verification**: Python reference vs Rust pointwise parity (`< 1e-12` on final estimates/SEs; exact equality of all six bitmasks and both all-`t` flags) on the first 100 replications of every cell (`parity_replications`; 12 in smoke) and in pytest; bit-exact thread-count invariance (arrays and SHA-256 digest of all output arrays, threads `1` vs `8` on 120 replications in the full config; threads `1, 2, 4, 8` in Rust/pytest); chunked processing reproduces single-batch outputs bit for bit because of per-replication seeds.
+- **Outputs** (atomic writes): `results/simultaneous_coverage.csv`, `results/estimator_bias_and_coverage.csv`, `results/all_t_violation.csv`, `results/parity.csv`, `results/replication_summary.csv`, `results/manifest.json` (hardware, versions, seeds, config snapshot, parity, thread-invariance digests, computed checks, repo-relative `code_pin`), and figures `results/simultaneous_coverage_vs_peeks.png`, `results/adaptive_bias_and_width.png`. `elapsed_seconds` in the manifest is a runtime diagnostic only; all statistical outputs are seed-deterministic.
+- **Notes**: synthetic Bernoulli two-arm design with known, bounded propensities; AIPW uses predictable regularized arm means `m_{a,i}`; the confidence sequence is the closed-form Gaussian-mixture e-value inversion with Hoeffding proxy `V = B²` and Ville's inequality over all integer `t = 1..T`. Monte Carlo standard errors are included in every table; `replication_summary.csv` stores estimates/SEs to 10 significant digits plus exact hex bitmasks and all-`t` flags. The workflow in `.github/workflows/ci.yml` runs Rust commands only for `native/delayed_feedback_rust`; the study crate's `cargo fmt` / `cargo test` / `cargo clippy` checks are listed above for local runs (and use `--locked`), while its Python tests and wheel install run through the same dynamically enumerated CI steps as the other projects.
+
 ## Verification
 
 ```bash
 ruff check .
 (cd selective_evaluation/delayed_feedback_calibration && pytest -q)
 (cd selective_evaluation/budgeted_audit_allocation && pytest -q)
+(cd adaptive_inference/adaptive_bandit_inference && pytest -q)
 pytest -q native/delayed_feedback_rust
 python scripts/check.py   # cargo fmt, clippy, cargo test, ruff, and pytest per project
 ```

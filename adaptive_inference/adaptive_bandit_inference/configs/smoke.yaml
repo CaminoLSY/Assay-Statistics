@@ -1,0 +1,29 @@
+﻿# Fast CPU smoke configuration for the adaptive bandit inference benchmark.
+horizon: 800
+replications: 300
+parity_replications: 12
+n_peeks: 100
+peek_counts: [1, 5, 10, 20, 50, 100]
+seed: 0
+alpha: 0.05
+t_scale: 100.0
+prior_strength: 1.0
+chunk_size: 300
+invariance_replications: 12
+invariance_threads: [1, 8]
+threads: null
+save_figures: true
+regimes:
+  - name: "null_effect"
+    p0: 0.50
+    p1: 0.50
+  - name: "alt_effect"
+    p0: 0.45
+    p1: 0.55
+policies:
+  - name: "adaptive"
+    eta: 16.0
+    eps_explore: 0.30
+  - name: "uniform"
+    eta: 16.0
+    eps_explore: 0.30

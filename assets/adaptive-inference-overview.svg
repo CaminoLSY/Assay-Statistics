@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="820" viewBox="0 0 1160 820" role="img" aria-label="Adaptive bandit inference study: one seeded uniform array drives a sequential adaptive policy, three online estimators including martingale AIPW, and two interval paths: fixed-horizon Wald intervals that fail under optional peeking and a closed-form Gaussian-mixture e-value confidence sequence that stays valid at all times; Rayon parallel replications with Python parity below 1e-12 and thread-invariant SHA-256.">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+    <style>
+      text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .title { font-size: 14.5px; font-weight: 700; fill: #0F172A; }
+      .band { font-size: 12.4px; font-weight: 700; }
+      .body { font-size: 12.0px; fill: #334155; }
+      .mono { font-family: "Cascadia Mono", Consolas, "DejaVu Sans Mono", Menlo, monospace; font-size: 10.8px; fill: #475569; }
+      .label { font-size: 10.6px; fill: #64748B; }
+      .accent-terra { fill: #C85A32; }
+      .accent-teal { fill: #2A7B6F; }
+      .accent-navy { fill: #1B365D; }
+    </style>
+  </defs>
+
+  <rect width="1160" height="820" fill="#FFFFFF"/>
+
+  <text x="40" y="42" font-size="22" font-weight="700" fill="#1B365D">Adaptive bandit inference · online estimation &amp; anytime-valid confidence sequences</text>
+  <text x="40" y="66" font-size="12.8" fill="#64748B">one seeded uniform array · predictable propensities · martingale AIPW · closed-form Gaussian-mixture CS · bit-exact Rayon parallel replications</text>
+
+  <!-- Band 1: data and policy -->
+  <rect x="40" y="88" width="1080" height="204" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+  <text x="60" y="114" class="band accent-teal">1 · SEEDED UNIFORMS → SEQUENTIAL ADAPTIVE POLICY → THREE ONLINE ESTIMATORS</text>
+
+  <!-- Box 1 -->
+  <rect x="60" y="130" width="300" height="146" rx="10" fill="#FFFFFF" stroke="#2A7B6F" stroke-width="1.6"/>
+  <text x="78" y="154" class="title accent-teal">Seeded uniform array U</text>
+  <text x="78" y="176" class="mono">rng = default_rng(cell_seed + rep)</text>
+  <text x="78" y="195" class="mono">U ∈ [0,1)^(T×2): (u_select, u_reward)</text>
+  <text x="78" y="214" class="mono">T = 2,000 · R = 10,000 per cell</text>
+  <text x="78" y="237" class="body">identical arrays feed the Python oracle</text>
+  <text x="78" y="256" class="body">and the Rust engine · parity &lt; 1e-12</text>
+
+  <!-- Box 2 -->
+  <rect x="405" y="130" width="345" height="146" rx="10" fill="#FFFFFF" stroke="#1B365D" stroke-width="1.6"/>
+  <text x="423" y="154" class="title">Adaptive policy (predictable from F_{t-1})</text>
+  <text x="423" y="176" class="mono">m_a = (Σ_{j&lt;t} 1{A_j=a} Y_j + 0.5) / (N_a + 1)</text>
+  <text x="423" y="195" class="mono">π_a = (1−ε)·softmax(η·m)_a + ε/2</text>
+  <text x="423" y="214" class="mono">A_t = 1{u_select &lt; π_1} · π_t = π_{A_t}</text>
+  <text x="423" y="233" class="mono">Y_t = 1{u_reward &lt; p_{A_t}}</text>
+  <text x="423" y="256" class="body">π_a ∈ [ε/2, 1−ε/2] · uniform control π = 0.5</text>
+
+  <!-- Box 3 -->
+  <rect x="795" y="130" width="305" height="146" rx="10" fill="#FFFFFF" stroke="#C85A32" stroke-width="1.6"/>
+  <text x="813" y="154" class="title accent-terra">Three online estimators at every t</text>
+  <text x="813" y="176" class="mono">naive: Ȳ_{1,t} − Ȳ_{0,t}  (biased if adaptive)</text>
+  <text x="813" y="195" class="mono">IPW: (1/t) Σ (1{A_i=a}/π_i) Y_i</text>
+  <text x="813" y="214" class="mono">AIPW: (1/t) Σ D_i,  D_i = φ_{i,1} − φ_{i,0}</text>
+  <text x="813" y="233" class="mono">φ_{i,a} = m_{a,i} + (1{A_i=a}/π_i)(Y_i − m_{a,i})</text>
+  <text x="813" y="256" class="body">E[D_i | F_{i-1}] = Δ exactly at every step</text>
+
+  <path d="M360 203 H397" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="378" y="194" text-anchor="middle" class="label">draws</text>
+  <path d="M750 203 H787" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="768" y="194" text-anchor="middle" class="label">(A_t, Y_t)</text>
+
+  <!-- Band 2: inference paths -->
+  <rect x="40" y="304" width="1080" height="236" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+  <text x="60" y="330" class="band accent-navy">2 · TWO INTERVAL PATHS FROM THE SAME AIPW SCORES</text>
+
+  <!-- Wald path -->
+  <rect x="60" y="346" width="500" height="176" rx="10" fill="#FFFFFF" stroke="#C85A32" stroke-width="1.6"/>
+  <text x="78" y="372" class="title accent-terra">Fixed-horizon Wald · Δ̂_t ± z₀.₉₇₅ · s_t / √t</text>
+  <text x="78" y="396" class="body">calibrated for one pre-specified sample size t</text>
+  <text x="78" y="417" class="body">K peeks at t₁ &lt; … &lt; t_K: fixed-horizon intervals do not control</text>
+  <text x="78" y="436" class="body">P(Δ covered at ALL K peeks) — optional-stopping inflation</text>
+  <text x="78" y="459" class="body">naive difference in means adds adaptive-sampling bias on top</text>
+  <text x="78" y="486" class="mono">mask bit k ⇔ Δ ∈ CI_{t_k} · prefix over K ∈ {1,5,10,20,50,100}</text>
+  <text x="78" y="505" class="mono">also checked at every t = 2..T → ever_miss_wald_all_t</text>
+
+  <!-- CS path -->
+  <rect x="600" y="346" width="500" height="176" rx="10" fill="#FFFFFF" stroke="#2A7B6F" stroke-width="1.6"/>
+  <text x="618" y="372" class="title accent-teal">Anytime-valid CS · Gaussian-mixture e-value + Ville</text>
+  <text x="618" y="395" class="mono">|D_i| ≤ B = 1/π_min · Hoeffding: E[e^{λ(D_i−Δ)}|F] ≤ e^{λ²B²/2}</text>
+  <text x="618" y="414" class="mono">M_t(m) = (1+t/t_scale)^(−1/2) exp( S_t(m)² / (2B² t_scale(1+t/t_scale)) )</text>
+  <text x="618" y="433" class="mono">M_t(Δ) supermartingale ⇒ P(∃ t: M_t(Δ) ≥ 1/α) ≤ α</text>
+  <text x="618" y="452" class="mono">c_t = B √( 2 t_scale (1+t/t_scale) ln((1/α)√(1+t/t_scale)) )</text>
+  <text x="618" y="471" class="mono">CS_t = [ (ΣD_i − c_t)/t , (ΣD_i + c_t)/t ] ∩ [−1, 1]</text>
+  <text x="618" y="495" class="body">closed form · no grid union · valid simultaneously at all t = 1..T</text>
+  <text x="618" y="514" class="mono">ever_miss_cs_all_t: streaming violation check over every step</text>
+
+  <path d="M560 380 V362 H592" fill="none" stroke="#475569" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M560 500 V520 H592" fill="none" stroke="#475569" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <!-- Band 3: verification -->
+  <rect x="40" y="558" width="1080" height="146" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+  <text x="60" y="584" class="band accent-teal">3 · VERIFICATION &amp; DETERMINISTIC REPLICATIONS</text>
+
+  <rect x="60" y="600" width="336" height="88" rx="10" fill="#FFFFFF" stroke="#2A7B6F" stroke-width="1.5"/>
+  <text x="78" y="624" class="title accent-teal">Pointwise parity</text>
+  <text x="78" y="645" class="body">Python reference vs Rust on the same U:</text>
+  <text x="78" y="664" class="body">max |Δest| = 0.0, |ΔSE| = 0.0 (&lt; 1e-12), masks</text>
+  <text x="78" y="681" class="body">and all-t flags exactly equal</text>
+
+  <rect x="412" y="600" width="336" height="88" rx="10" fill="#FFFFFF" stroke="#1B365D" stroke-width="1.5"/>
+  <text x="430" y="624" class="title">Thread-count invariance</text>
+  <text x="430" y="645" class="body">Rayon over replications · indexed collect:</text>
+  <text x="430" y="664" class="body">threads 1 vs 8 identical arrays and</text>
+  <text x="430" y="681" class="body">one SHA-256 digest over all output arrays</text>
+
+  <rect x="764" y="600" width="336" height="88" rx="10" fill="#FFFFFF" stroke="#C85A32" stroke-width="1.5"/>
+  <text x="782" y="624" class="title accent-terra">Auditable tables</text>
+  <text x="782" y="645" class="body">per-rep seeds → deterministic CSV bytes</text>
+  <text x="782" y="664" class="body">n_hold / R exact from hex bitmasks;</text>
+  <text x="782" y="681" class="body">replication_summary.csv recomputes every table</text>
+
+  <!-- Footer -->
+  <text x="40" y="738" class="label">Study: adaptive_inference/adaptive_bandit_inference · self-contained PyO3 + Rayon mixed package + pure-Python/NumPy reference.</text>
+  <text x="40" y="760" class="label">CS guarantee: Ville's inequality over all integer times t ≥ 1 with no asymptotics; Hoeffding proxy V = B² makes the CS conservative (wider than Wald) in exchange for time-uniform validity.</text>
+  <text x="40" y="782" class="label">Tables, figures, and manifest are written atomically by python -m adaptive_bandit_inference.benchmark --config configs/full.yaml --output results.</text>
+</svg>

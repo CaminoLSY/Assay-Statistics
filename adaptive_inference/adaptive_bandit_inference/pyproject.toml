@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "adaptive-bandit-inference"
+version = "0.1.0"
+description = "Rigorous Monte Carlo study of adaptive bandit assignment, online doubly robust estimation, and anytime-valid confidence sequences."
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    "pyyaml>=6.0",
+]
+
+[tool.maturin]
+bindings = "pyo3"
+python-source = "src"
+module-name = "adaptive_bandit_inference._core"
+features = ["python"]
+strip = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
