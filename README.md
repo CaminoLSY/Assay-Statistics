@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="assets/assay-wordmark.svg" width="640" alt="Assay">
+  <img src="assets/assay-statistics-wordmark.svg" width="640" alt="Assay-Statistics · Statistics">
 </p>
 
 <p align="center"><strong>Selective evaluation, censoring calibration, and budget-constrained auditing simulations.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/CaminoLSY/Assay/actions/workflows/ci.yml"><img src="https://github.com/CaminoLSY/Assay/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/CaminoLSY/Assay-Statistics/actions/workflows/ci.yml"><img src="https://github.com/CaminoLSY/Assay-Statistics/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2A7B6F?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-1B365D?style=flat-square" alt="Python 3.10+">
-  <a href="https://github.com/CaminoLSY/Assay/releases"><img src="https://img.shields.io/github/v/release/CaminoLSY/Assay?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/CaminoLSY/Assay-Statistics/releases"><img src="https://img.shields.io/github/v/release/CaminoLSY/Assay-Statistics?style=flat-square" alt="Release"></a>
 </p>
 
 <p align="center">
@@ -17,9 +17,9 @@
 
 ## Overview
 
-![Assay study map](assets/assay-overview.svg)
+![Assay-Statistics study map](assets/assay-statistics-overview.svg)
 
-Assay contains two self-contained simulation studies on selective evaluation and statistical verification. Each study ships code, configs, tests, raw replication outputs, figures, and a runtime manifest.
+Assay-Statistics contains two self-contained simulation studies on selective evaluation and statistical verification. Each study ships code, configs, tests, raw replication outputs, figures, and a runtime manifest.
 
 ## Studies
 
